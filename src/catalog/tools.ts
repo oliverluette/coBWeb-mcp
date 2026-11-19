@@ -318,9 +318,9 @@ export const CATALOG: readonly ToolSpec[] = [
     name: 'bw_run',
     title: 'Run loads and runtime actions',
     description:
-      'Runtime actions that change data: run_dtp, start_chain (wait_seconds up to 600), activate_request and delete_request (id = request TSN, name = target), delete_data (all data of an ADSO), run_remodeling (name = provider, id = rule, mode), push_data (records into a write-interface ADSO). Check the result with bw_monitor. Only where the administrator allows runtime actions.',
+      'Runtime actions that change data: run_dtp, start_chain (wait_seconds up to 600), restart_step (repeat a failed step of a chain run: name = chain, id = log id, step), activate_request and delete_request (id = request TSN, name = target), delete_data (all data of an ADSO), run_remodeling (name = provider, id = rule, mode), push_data (records into a write-interface ADSO). Check the result with bw_monitor. Only where the administrator allows runtime actions.',
     actionParam: 'action',
-    actions: ['run_dtp', 'start_chain', 'activate_request', 'delete_request', 'delete_data', 'run_remodeling', 'push_data'],
+    actions: ['run_dtp', 'start_chain', 'restart_step', 'activate_request', 'delete_request', 'delete_data', 'run_remodeling', 'push_data'],
     types: [],
     destructive: true,
     idempotent: false,
@@ -329,7 +329,8 @@ export const CATALOG: readonly ToolSpec[] = [
       properties: {
         action: actionEnum(ctx),
         name: { type: 'string', description: 'DTP, chain, ADSO or provider.' },
-        id: { type: 'string', description: 'Request TSN or remodeling rule.' },
+        id: { type: 'string', description: 'Request TSN, remodeling rule or run log id.' },
+        step: { type: 'string', description: 'restart_step: step id; optional when one step failed.' },
         storage: { type: 'string', description: 'Request storage, default AQ.' },
         target_type: { type: 'string', description: 'delete_request: ADSO (default) or IOBJ.' },
         all_requests: { type: 'boolean', description: 'delete_request: every request of the target.' },

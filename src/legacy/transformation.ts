@@ -892,42 +892,54 @@ function buildNoUpdateToRoutineRule(
     </rule>`;
 }
 
+/** coBWeb: one key field of a lookup object and the source field that fills it. */
+export interface LookupPair {
+  key: string;
+  source: string;
+  /** false for a field without InfoObject (it has no infoObjectName). */
+  infoObject?: boolean;
+}
+
 /**
  * Build a StepRead (Lookup) rule to replace any existing rule.
+ * coBWeb: one rule source and one step input per key field of the lookup object.
  */
 function buildLookupRule(
   _ruleXml: string,
   groupId: string,
   ruleId: string,
   targetInfoObject: string,
-  sourceField: string,
+  pairs: LookupPair[],
   lookupObject: string,
   lookupObjectType: string,
+  targetIsInfoObject = true,
 ): string {
-  const src = sourceField.toUpperCase();
   const tgt = targetInfoObject.toUpperCase();
+  const iobjAttr = (name: string, isIobj: boolean) => (isIobj ? ` infoObjectName="${name}"` : '');
   const g = groupId;
   const rv = ruleId;
+  const sources = pairs.map((p, i) => `<source id="${i + 1}">
+        <input>#///group${g}/rule${rv}/step2/input${i + 1}</input>
+        <elementRef>#///source/segment1/${p.source.toUpperCase()}</elementRef>
+      </source>`).join('\n      ');
+  const inputs = pairs.map((p, i) => `<input id="${i + 1}">
+          <output>#///group${g}/rule${rv}/source${i + 1}</output>
+          <element name="${p.key.toUpperCase()}"${iobjAttr(p.key.toUpperCase(), p.infoObject !== false)}>
+            <inlineType name="CHAR" length="22" semanticType="date" globalElementName="${p.key.toUpperCase()}"/>
+          </element>
+        </input>`).join('\n        ');
 
   return `<rule id="${rv}" description="">
-      <source id="1">
-        <input>#///group${g}/rule${rv}/step2/input1</input>
-        <elementRef>#///source/segment1/${src}</elementRef>
-      </source>
+      ${sources}
       <target id="1" performConversionExit="NOT_SUPPORTED">
         <output>#///group${g}/rule${rv}/step2/output1</output>
         <elementRef>#///target/segment1/${tgt}</elementRef>
       </target>
       <step xsi:type="trfn:StepRead" id="2" rank="MAIN" type="READ" objectName="${lookupObject}" objectType="${lookupObjectType}">
-        <input id="1">
-          <output>#///group${g}/rule${rv}/source1</output>
-          <element name="${src}" infoObjectName="${src}">
-            <inlineType name="CHAR" length="22" semanticType="date" globalElementName="${src}"/>
-          </element>
-        </input>
+        ${inputs}
         <output id="1">
           <input>#///group${g}/rule${rv}/target1</input>
-          <element name="${tgt}" infoObjectName="${tgt}">
+          <element name="${tgt}"${iobjAttr(tgt, targetIsInfoObject)}>
             <inlineType name="CHAR" length="1" semanticType="date" globalElementName="${tgt}"/>
           </element>
         </output>
@@ -1382,11 +1394,13 @@ export async function bwUpdateTransformation(
   conversion?: RuleConversion,
   aggregation?: string,
   ruleTypeGiven = true,
+  lookupPairs?: LookupPair[], // coBWeb: every key field of the lookup object with its source field
 ): Promise<string> {
   if (aggregation === undefined) {
     return updateRule(
       client, transformationName, sourceField, targetInfoObject, ruleType, formula, constantValue,
       lookupObject, lookupObjectType, transport, additionalSourceFields, unitSourceField, conversion,
+      undefined, lookupPairs,
     );
   }
 
@@ -1402,7 +1416,8 @@ export async function bwUpdateTransformation(
 
   // Checked on the current document before anything is locked or rewritten.
   const current = await freshReadInactive(transformationName.toLowerCase());
-  const probe = setTargetAggregation(current.body, tgtUpper, aggr);
+  const datamart = await targetIsDatamart(current.body);
+  const probe = setTargetAggregation(current.body, tgtUpper, aggr, { datamart });
   if ('error' in probe) {
     return JSON.stringify({ success: false, message: `${probe.error} The rule was not changed.` });
   }
@@ -1444,16 +1459,42 @@ export async function bwUpdateTransformation(
     client, transformationName, sourceField, targetInfoObject, ruleType, formula, constantValue,
     lookupObject, lookupObjectType, transport, additionalSourceFields, unitSourceField, conversion,
     (xml) => {
-      const set = setTargetAggregation(xml, tgtUpper, aggr);
+      const set = setTargetAggregation(xml, tgtUpper, aggr, { datamart });
       if ('error' in set) throw new Error(`${set.error} The transformation was not saved.`);
       return set.xml;
     },
+    lookupPairs,
   );
   const result = JSON.parse(text) as Record<string, unknown>;
   if (result.success !== true) return text;
   result.aggregation = { target: tgtUpper, previous: probe.previous, now: aggr };
   result.message = `${String(result.message)} Aggregation set to ${aggr} (was ${probe.previous}).`;
   return JSON.stringify(result);
+}
+
+/** coBWeb: the aggregation of the key figure itself (SUM when the target names none). */
+function ownAggregation(tag: string): string {
+  const own = tag.match(/\baggregationBehavior="([^"]*)"/)?.[1]?.toUpperCase();
+  return own && ['SUM', 'MIN', 'MAX'].includes(own) ? own : 'SUM';
+}
+
+/** coBWeb: the aggregations BW offers for a rule into this target field. */
+export function allowedAggregations(tag: string, datamart: boolean): string[] {
+  return [...new Set([ownAggregation(tag), ...(datamart ? [] : ['MOV']), 'NOP'])];
+}
+
+/** coBWeb: whether the transformation's target is a data mart DataStore object. */
+async function targetIsDatamart(xml: string): Promise<boolean> {
+  const target = xml.match(/<target\b[^>]*\bid="0"[^>]*>/)?.[0] ?? '';
+  if (!/\btype="ADSO"/.test(target)) return false;
+  const name = target.match(/\bname="([^"]+)"/)?.[1];
+  if (!name) return false;
+  try {
+    const r = await freshRead(`/sap/bw/modeling/adso/${bwSeg(name.toLowerCase())}/m`, MEDIA_TYPES['adso']);
+    return /<adso:dataStore\b[^>]*\bcubeDeltaOnly="true"/.test(r.body);
+  } catch {
+    return false;
+  }
 }
 
 /** RSTRAN_AGGREGATION: the aggregation types a rule into a target key figure can have. */
@@ -1494,6 +1535,7 @@ export function setTargetAggregation(
   xml: string,
   field: string,
   aggregation: string,
+  opts: { datamart?: boolean } = {},
 ): { xml: string; previous: string } | { error: string } {
   const element = targetSegmentElements(xml).find((e) => e.name === field);
   if (!element) return { error: `${field} is not a field of the transformation's target.` };
@@ -1503,6 +1545,13 @@ export function setTargetAggregation(
   }
   if (/\baggregationCanBeOverwritten="false"/.test(element.tag) && previous !== aggregation) {
     return { error: `The target fixes the aggregation of ${field} to ${previous}; a transformation cannot override it.` };
+  }
+  // coBWeb: BW offers overwrite, no update and the key figure's own aggregation; other values it
+  // accepts in the document but keeps the old one. A data mart ADSO cannot be overwritten.
+  const allowed = allowedAggregations(element.tag, opts.datamart === true);
+  if (aggregation !== previous && !allowed.includes(aggregation)) {
+    const why = aggregation === 'MOV' && opts.datamart ? 'a data mart DataStore object cannot be overwritten' : `the aggregation of ${field} itself is ${ownAggregation(element.tag)}`;
+    return { error: `${aggregation} is not possible for ${field} (${why}); allowed: ${allowed.join(', ')}.` };
   }
   const tag = element.tag.replace(/\baggregationType="[^"]*"/, `aggregationType="${aggregation}"`);
   return {
@@ -1526,6 +1575,7 @@ async function updateRule(
   unitSourceField?: string,
   conversion?: RuleConversion,
   adjustXml: (xml: string) => string = (xml) => xml,
+  lookupPairs?: LookupPair[],
 ): Promise<string> {
   const tgtUpper = targetInfoObject.toUpperCase();
   let srcUpper = sourceField?.toUpperCase() ?? '';
@@ -1796,7 +1846,7 @@ async function updateRule(
         message: 'lookup_object and lookup_object_type are required for rule_type="lookup".',
       });
     }
-    if (!srcUpper) {
+    if (!srcUpper && !lookupPairs?.length) {
       return JSON.stringify({
         success: false,
         message: 'source_field is required for rule_type="lookup".',
@@ -1819,9 +1869,10 @@ async function updateRule(
       ruleInfo.groupId,
       ruleInfo.ruleId,
       tgtUpper,
-      srcUpper,
+      lookupPairs?.length ? lookupPairs : [{ key: srcUpper, source: srcUpper }],
       lookupObject.toUpperCase(),
       lookupObjectType.toUpperCase(),
+      /\binfoObjectName="/.test(targetSegmentElements(originalXml).find((e) => e.name === tgtUpper)?.tag ?? 'infoObjectName="'),
     );
 
     updatedXml = originalXml.replace(ruleInfo.oldRuleXml, newRule);

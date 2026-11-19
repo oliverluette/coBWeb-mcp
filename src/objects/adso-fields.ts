@@ -45,6 +45,7 @@ export const FIELD_PROPERTIES: JsonObject = {
       currency: { type: 'string' },
       unit: { type: 'string' },
       reference: { type: 'string' },
+      sid: { type: 'string', enum: ['load', 'reporting'] },
     },
     required: ['field'],
     additionalProperties: false,
@@ -52,6 +53,8 @@ export const FIELD_PROPERTIES: JsonObject = {
 };
 
 export interface FieldProps {
+  /** SIDs of an InfoObject field: determined when loading (S) or at query runtime (R). */
+  sid?: 'load' | 'reporting';
   label?: string;
   group?: string;
   aggregation?: string;
@@ -135,6 +138,16 @@ export function editField(xml: string, field: string, p: FieldProps, adso: strin
     if (attr('dimension') !== value) {
       open = setAttr(open, 'dimension', value);
       changed.push(`${name} group`);
+    }
+  }
+  if (p.sid !== undefined) {
+    if (!attr('infoObjectName')) {
+      throw new ToolError('validation', `ADSO ${adso}: ${name} has no InfoObject, so it has no SIDs.`, 'Set sid only for InfoObject fields.');
+    }
+    const mode = p.sid === 'reporting' ? 'R' : 'S';
+    if (attr('sidDeterminationMode') !== mode) {
+      open = setAttr(open, 'sidDeterminationMode', mode);
+      changed.push(`${name} SIDs ${p.sid === 'reporting' ? 'at query runtime' : 'when loading'}`);
     }
   }
   if (p.aggregation !== undefined && attr('infoObjectName') && attr('aggregationBehavior') !== p.aggregation) {

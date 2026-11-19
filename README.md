@@ -15,11 +15,13 @@ offer one tool per object type and operation.
 The design goal is a small, stable tool list that costs few input tokens on every step, and
 writes that finish a task in few calls:
 
-- **Few tools, small schemas.** The whole catalog has 11 tools and about 16,200 characters
-  (roughly 4,600 tokens). The default profile `modeling` has 8 tools and about 10,600 characters.
+- **Few tools, small schemas.** The whole catalog has 11 tools and about 16,300 characters
+  (roughly 4,600 tokens). The default profile `modeling` has 8 tools and about 10,500 characters.
 - **One call per change.** `bw_write` takes several objects at once (InfoObjects, a DataStore
   object, a CompositeProvider, a transformation and its DTP), orders them by dependency, locks,
-  saves, activates and unlocks. The model never handles lock handles or sessions.
+  saves, activates and unlocks. Fields an object needs come along (compounding parents, unit
+  characteristics). The model never handles lock handles or sessions; the BW sessions of a call
+  end with it.
 - **Declarative specs.** An object is described by a spec; the same spec again reports
   `unchanged`. `bw_describe` returns the spec format of a type.
 - **Compact answers.** Reads return a summary first; `detail` and `part` give more on request.
@@ -38,10 +40,10 @@ writes that finish a task in few calls:
 | `bw_context` | data flow and where-used of an object in one answer |
 | `bw_describe` | the spec format `bw_write` expects for a type |
 | `bw_write` | create, update, delete several objects and activate them in one call; `validate_only` checks without writing |
-| `bw_activate` | check or activate inactive objects |
+| `bw_activate` | activate inactive objects, or only run BW's activation check (`check_only`) |
 | `bw_data` | query data (rows, columns, filters, variables, hierarchy nodes), DataSource preview, characteristic values |
 | `bw_monitor` | process chain runs, load requests, remodeling requests, query statistics |
-| `bw_run` | run a DTP, start a process chain, activate or delete requests, remodeling, push data into an ADSO |
+| `bw_run` | run a DTP, start a process chain, repeat a failed chain step, activate or delete requests, remodeling, push data into an ADSO |
 | `bw_transport` | changeable transport requests, transport tasks, package assignment, moving objects between InfoAreas |
 | `bw_system` | system profile and active safety settings; release a lock after an aborted change |
 
@@ -52,12 +54,12 @@ Parameters and examples: [docs/TOOLS.md](docs/TOOLS.md).
 | Code | Object | Read | Write |
 |---|---|---|---|
 | `AREA` | InfoArea | ✔ | create, update, delete |
-| `IOBJ` | InfoObject (characteristics, key figures, attributes, compounding, reference characteristics, text types, hierarchies) | ✔ | create, update, delete |
-| `ADSO` | DataStore object (advanced) incl. fields without InfoObject, keys, settings, planning | ✔ | create, update, delete |
-| `HCPR` | CompositeProvider (union, join), mappings, field groups | ✔ | create, update, delete |
+| `IOBJ` | InfoObject (characteristics, key figures, attributes of any type, compounding, reference characteristics, master data, text types, hierarchy settings, currency or unit from a characteristic) | ✔ | create, update, delete |
+| `ADSO` | DataStore object (advanced) incl. fields without InfoObject, keys, settings, static partitions, SID determination, planning | ✔ | create, update, delete |
+| `HCPR` | CompositeProvider (union, join), mappings, field groups, navigation attributes | ✔ | create, update, delete |
 | `TRCS` | InfoSource | ✔ | create, update, delete |
-| `TRFN` | Transformation: rules, lookups, start, end and expert routines, runtime | ✔ | create, update, delete |
-| `DTPA` | Data transfer process: mode, filters, filter routines, semantic groups | ✔ | create, update, delete |
+| `TRFN` | Transformation: rules, lookups over the full key, start, end and expert routines, runtime | ✔ | create, update, delete |
+| `DTPA` | Data transfer process: mode, filters, filter routines, semantic groups, execution settings | ✔ | create, update, delete |
 | `RSDS` | DataSource: fields, delta | ✔ | create, update, delete |
 | `LSYS` | Source system and its entities | ✔ | – |
 | `RSPC` | Process chain: steps, decisions, scheduling; settings of each process variant | ✔ | create, update, delete |
@@ -113,6 +115,7 @@ Tools and safety (all optional; without flags the server is read-only):
 | `COBWEB_MAX_RESULT_CHARS` | `20000` | upper bound of every tool result |
 | `COBWEB_AUDIT_FILE` | – | file for the audit log (one JSON line per written object) |
 | `COBWEB_LOG_LEVEL` | `info` | `error`, `warn`, `info`, `debug` (stderr) |
+| `COBWEB_END_SESSIONS` | `true` | end the BW sessions of a call when it returns, and all at shutdown; `false` for a proxy that keeps the sessions itself |
 | `COBWEB_STRUCTURED` | `false` | structured results for programs, not for model clients (see [docs/TOOLS.md](docs/TOOLS.md#structured-results-cobweb_structuredtrue)) |
 
 Profiles:

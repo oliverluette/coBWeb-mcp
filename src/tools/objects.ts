@@ -10,6 +10,7 @@ import type { JsonObject } from '../catalog/tools.js';
 import { ToolError, classify } from '../format/errors.js';
 import { matchesAny } from '../policy/policy.js';
 import { activateObject } from '../engine/activation.js';
+import { parseCheckMessages } from '../legacy/activation.js';
 import { runWrite, type EngineDeps } from '../engine/write.js';
 import { isNotFound, type Detail, type ObjectAdapter, type ObjectReader } from '../objects/adapter.js';
 import { ADAPTERS, READERS } from '../objects/registry.js';
@@ -94,10 +95,20 @@ export async function bwWrite(args: JsonObject, ctx: HandlerContext, deps: Engin
   );
 }
 
+/**
+ * The answer of a check without activation: whether the saved inactive version would activate,
+ * BW's errors, and its warnings. Information messages are left out.
+ */
+export function checkLines(type: string, name: string, messages: { type: string; text: string }[]): string[] {
+  const errors = messages.filter((m) => /error|abort/i.test(m.type)).map((m) => m.text);
+  const warnings = messages.filter((m) => /warning/i.test(m.type)).map((m) => m.text);
+  const lines = [errors.length ? `failed    ${type} ${name}: would not activate: ${errors.slice(0, 6).join(' / ')}` : `checked   ${type} ${name}: would activate; nothing was activated`];
+  if (warnings.length) lines.push(`          warnings: ${warnings.slice(0, 6).join(' / ')}`);
+  return lines;
+}
+
 export async function bwActivate(args: JsonObject, ctx: HandlerContext, deps: EngineDeps = ENGINE_DEPS): Promise<string> {
-  if (args.check_only === true) {
-    throw new ToolError('not_implemented', 'check_only is not implemented yet.', 'Call bw_activate without check_only; activation runs the check first.');
-  }
+  const checkOnly = args.check_only === true;
   const objects = args.objects as JsonObject[];
   const transport = typeof args.transport === 'string' ? args.transport : undefined;
   const client = ctx.client() as unknown as BwClient;
@@ -121,6 +132,14 @@ export async function bwActivate(args: JsonObject, ctx: HandlerContext, deps: En
       }
       if ((loc.package && !matchesAny(ctx.config.allowedPackages, loc.package)) || (loc.infoArea && !matchesAny(ctx.config.allowedInfoAreas, loc.infoArea))) {
         lines.push(`failed    ${type} ${name}: outside the allowed packages or InfoAreas of this server`);
+        continue;
+      }
+      if (checkOnly) {
+        if (!adapter.activationType) {
+          lines.push(`failed    ${type} ${name}: check_only is not supported for ${type}; bw_read shows its state`);
+          continue;
+        }
+        lines.push(...checkLines(type, name, parseCheckMessages(await client.check(adapter.activationType, name, sourceSystem))));
         continue;
       }
       let r: { ok: boolean; messages: string[]; deactivated: string[] };

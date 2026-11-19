@@ -33,7 +33,7 @@ coBWeb is a TypeScript MCP server (stdio) for one BW system per process.
 | `src/engine/` | the write flow: dependency order, lock, save, activate, unlock, where-used checks, `validate_only` |
 | `src/objects/` | one adapter per object type: spec check, read summary, create, update, delete |
 | `src/legacy/` | the BW REST paths for modeling, reporting, runtime and transports |
-| `src/bw/` | HTTP client (sessions, CSRF, locks, retries), platform and media type discovery |
+| `src/bw/` | HTTP client (sessions, CSRF, locks, retries, keep-alive), platform and media type discovery; the sessions a tool call opens end with the call, a session holding a lock with its unlock, all at shutdown |
 | `src/transport/` | stdio entry point |
 
 ## Object adapters

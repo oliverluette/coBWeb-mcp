@@ -500,6 +500,9 @@ function parseDimElement(
   if (infoObjectTypeKv) result.infoObjectType = infoObjectTypeKv['@_value'];
   const vp = valuePresentationOf(elem);
   if (vp) result.valuePresentation = vp;
+  // coBWeb: a description of the characteristic in this query, not the InfoObject's.
+  const desc = elem['Qry:description'] as Record<string, unknown> | undefined;
+  if (desc && (desc['@_default'] === 'false' || desc['@_default'] === false)) result.ownDescription = true;
   return result;
 }
 

@@ -14,11 +14,14 @@ import {
   buildAdsoElement,
   bwCreateAdso,
   injectElement,
+  adsoLabelRaw,
   removeElement,
+  setAdsoLabel,
   setRootAttr,
   typePresets,
 } from '../legacy/adso.js';
 import { parseInfoObjectProps } from '../legacy/infoobject.js';
+import { parseIobj } from './iobj.js';
 import { ToolError } from '../format/errors.js';
 import { bwDelete } from '../legacy/delete.js';
 import { planningPart } from './planning.js';
@@ -114,6 +117,18 @@ const SETTING_ATTR: Record<string, string> = {
   snapshot: 'snapShotScenario',
   planning: 'planningMode',
 };
+/** Flags only the standard type can carry. */
+const STANDARD_ONLY = ['writeChangelog', 'snapShotScenario', 'uniqueDataRecords'];
+
+/** The problem of settings that need the standard type, for the given preset, or undefined. */
+export function settingsProblem(preset: string, settings: unknown): string | undefined {
+  if (preset === 'standard' || !settings || typeof settings !== 'object') return undefined;
+  const on = Object.entries(settings as Record<string, unknown>)
+    .filter(([k, v]) => v === true && STANDARD_ONLY.includes(SETTING_ATTR[k] ?? ''))
+    .map(([k]) => k);
+  return on.length ? `settings: ${on.join(', ')} only for preset standard, not ${preset}` : undefined;
+}
+
 const SETTINGS: JsonObject = {
   type: 'object',
   properties: Object.fromEntries(Object.keys(SETTING_ATTR).map((k) => [k, { type: 'boolean' }])),
@@ -127,6 +142,15 @@ const CREATE: JsonObject = {
     preset: { type: 'string', enum: PRESETS },
     fields: FIELDS,
     keys: NAMES,
+    partitioning: {
+      type: 'object',
+      properties: {
+        field: { type: 'string' },
+        ranges: { type: 'array', items: { type: 'object', properties: { low: { type: 'string' }, high: { type: 'string' } }, required: ['low', 'high'], additionalProperties: false } },
+      },
+      required: ['field', 'ranges'],
+      additionalProperties: false,
+    },
     write_interface: { type: 'boolean' },
     field_properties: FIELD_PROPERTIES,
     settings: SETTINGS,
@@ -144,6 +168,15 @@ const UPDATE: JsonObject = {
     fields_add: FIELDS,
     fields_remove: NAMES,
     keys: NAMES,
+    partitioning: {
+      type: 'object',
+      properties: {
+        field: { type: 'string' },
+        ranges: { type: 'array', items: { type: 'object', properties: { low: { type: 'string' }, high: { type: 'string' } }, required: ['low', 'high'], additionalProperties: false } },
+      },
+      required: ['field', 'ranges'],
+      additionalProperties: false,
+    },
     write_interface: { type: 'boolean' },
     field_properties: FIELD_PROPERTIES,
     settings: SETTINGS,
@@ -166,6 +199,15 @@ export interface AdsoField {
   aggregation?: string;
   label: string;
   group?: string;
+  /** SID determination: S when loading, R at query runtime, N none (fields without InfoObject). */
+  sidMode?: string;
+}
+
+/** One range of a static range partitioning. */
+export interface AdsoPartition {
+  field: string;
+  low: string;
+  high: string;
 }
 
 export interface AdsoModel {
@@ -181,6 +223,7 @@ export interface AdsoModel {
   keys: string[];
   groups: string[];
   tables: string[];
+  partitions: AdsoPartition[];
 }
 
 const FLAG_NAMES = ['activateData', 'writeChangelog', 'isReportingObject', 'cubeDeltaOnly', 'directUpdate', 'noAqDeletion', 'uniqueDataRecords', 'snapShotScenario', 'planningMode', 'pushMode'];
@@ -218,12 +261,13 @@ export function parseAdso(name: string, xml: string): AdsoModel {
           '',
       ),
       group: attr(attrs, 'dimension')?.replace(/^#\/\/\//, '').replace(/§$/, ''),
+      sidMode: attr(attrs, 'sidDeterminationMode'),
     });
   }
   const loc = locationFromXml(xml);
   return {
     name: name.toUpperCase(),
-    label: xmlDecode(xml.match(/<endUserTexts\b[^>]*\blabel="([^"]*)"/)?.[1] ?? ''),
+    label: xmlDecode(adsoLabelRaw(xml)),
     infoArea: loc.infoArea,
     package: loc.package,
     status: documentStatus(xml),
@@ -234,6 +278,7 @@ export function parseAdso(name: string, xml: string): AdsoModel {
     keys: [...xml.matchAll(/<keyElement>[^<]*?([A-Z0-9_/]+)<\/keyElement>/g)].map((k) => k[1].replace(/^.*\//, '')),
     groups: [...xml.matchAll(/<dimension\b[^>]*\bname="([^"]+)"/g)].map((d) => d[1]),
     tables: [...xml.matchAll(/<tables\b[^>]*\btableName="([^"]+)"[^>]*\btableType="([^"]+)"/g)].map((t) => `${t[1]} (${t[2]})`),
+    partitions: partitionsOf(xml),
   };
 }
 
@@ -255,7 +300,7 @@ export function summarizeAdso(m: AdsoModel, detail: 'summary' | 'full', part?: s
     const t = Math.max(4, ...m.fields.map((f) => fieldType(f).length));
     return m.fields.map(
       (f) =>
-        `  ${keys.has(f.name) ? '*' : ' '} ${f.name.padEnd(n)}  ${fieldType(f).padEnd(t)}  ${f.label}${f.kind === 'pure' ? ' (field)' : ''}${detail === 'full' && f.group ? `  [group ${f.group}]` : ''}`.trimEnd(),
+        `  ${keys.has(f.name) ? '*' : ' '} ${f.name.padEnd(n)}  ${fieldType(f).padEnd(t)}  ${f.label}${f.kind === 'pure' ? ' (field)' : ''}${detail === 'full' && f.group ? `  [group ${f.group}]` : ''}${f.sidMode === 'R' ? '  [SIDs at query runtime]' : ''}`.trimEnd(),
     );
   };
   const p = part?.toLowerCase();
@@ -263,6 +308,7 @@ export function summarizeAdso(m: AdsoModel, detail: 'summary' | 'full', part?: s
   if (p === 'settings') return `${head}\n${Object.entries(m.flags).map(([k, v]) => `${k}=${v}`).join(' ')}`;
   const lines = [head, `Fields (${m.fields.length}, key marked *):`, ...fieldLines()];
   if (p === 'fields') return lines.join('\n');
+  if (m.partitions.length) lines.push(`Partitions on ${m.partitions[0]!.field}: ${m.partitions.map((x) => `${x.low}..${x.high}`).join(', ')}`);
   if (detail === 'full') {
     lines.push(`Settings: ${Object.entries(m.flags).map(([k, v]) => `${k}=${v}`).join(' ')}`);
     lines.push(`Field groups: ${m.groups.join(', ') || 'none'}`);
@@ -284,6 +330,12 @@ function entriesOf(v: unknown): FieldEntry[] {
   return v.map((e) => (typeof e === 'string' ? e.toUpperCase() : ({ ...(e as object), name: entryName(e) } as FieldEntry)));
 }
 
+function partitioningOf(v: unknown): Desired['partitioning'] {
+  if (!v || typeof v !== 'object') return undefined;
+  const o = v as JsonObject;
+  return { field: String(o.field), ranges: (Array.isArray(o.ranges) ? (o.ranges as JsonObject[]) : []).map((r) => ({ low: String(r.low), high: String(r.high) })) };
+}
+
 function propsOf(v: unknown): (FieldProps & { field: string })[] {
   if (!Array.isArray(v)) return [];
   return (v as JsonObject[]).map((p) => ({
@@ -294,6 +346,7 @@ function propsOf(v: unknown): (FieldProps & { field: string })[] {
     ...(typeof p.currency === 'string' ? { currency: p.currency } : {}),
     ...(typeof p.unit === 'string' ? { unit: p.unit } : {}),
     ...(typeof p.reference === 'string' ? { reference: p.reference } : {}),
+    ...(p.sid === 'load' || p.sid === 'reporting' ? { sid: p.sid } : {}),
   }));
 }
 
@@ -307,6 +360,111 @@ interface Desired {
   label?: string;
   preset?: string;
   writeInterface?: boolean;
+  partitioning?: { field: string; ranges: { low: string; high: string }[] };
+}
+
+/** The static range partitions of the document. */
+function partitionsOf(xml: string): AdsoPartition[] {
+  const seen = new Set<string>();
+  const out: AdsoPartition[] = [];
+  for (const m of xml.matchAll(/<partitioningCriteria\b[^>]*>/g)) {
+    const a = (n: string) => m[0].match(new RegExp(`\\b${n}="([^"]*)"`))?.[1] ?? '';
+    const p = { field: a('field').replace(/^#\/\/\//, ''), low: a('rangeLow'), high: a('rangeHigh') };
+    const k = `${a('partitionNumber')}|${p.low}|${p.high}`;
+    if (!seen.has(k)) {
+      seen.add(k);
+      out.push(p);
+    }
+  }
+  return out;
+}
+
+/**
+ * Write a static range partitioning: one <partitioningCriteria> per range, after the field
+ * groups. An empty list removes the partitioning. Bounds are given in internal format.
+ */
+export function setPartitioning(xml: string, field: string, ranges: { low: string; high: string }[]): string {
+  let out = xml.replace(/<partitioningCriteria\b[^>]*\/>/g, '');
+  if (!ranges.length) return out;
+  const f = field.toUpperCase();
+  const block = ranges
+    .map((r, i) => `<partitioningCriteria field="#///${f}" partitionNumber="${i + 1}" rangeLow="${xmlEscape(r.low)}" intLowValue="${xmlEscape(r.low)}" rangeHigh="${xmlEscape(r.high)}" intHighValue="${xmlEscape(r.high)}"/>`)
+    .join('');
+  const dims = [...out.matchAll(/<dimension\b[^>]*\/>|<dimension\b[^>]*>[\s\S]*?<\/dimension>/g)];
+  const last = dims[dims.length - 1];
+  if (last) {
+    const at = (last.index ?? 0) + last[0].length;
+    return out.slice(0, at) + block + out.slice(at);
+  }
+  return out.includes('<tables') ? out.replace('<tables', `${block}<tables`) : out.replace('</adso:dataStore>', `${block}</adso:dataStore>`);
+}
+
+/** What an InfoObject field needs in the same ADSO: its compounding parents and its unit characteristic. */
+export type FieldNeeds = (iobj: string) => Promise<{ compound: string[]; unit?: string }>;
+
+function needsReader(): FieldNeeds {
+  const cache = new Map<string, Promise<{ compound: string[]; unit?: string }>>();
+  return (name) => {
+    if (!cache.has(name)) {
+      cache.set(
+        name,
+        freshRead(`/sap/bw/modeling/iobj/${bwSeg(name.toLowerCase())}/a`, MEDIA_TYPES['iobj'])
+          .then((r) => {
+            const m = parseIobj(name, r.body);
+            return { compound: m.compound.map((c) => c.toUpperCase()), ...(m.unitCharacteristic ? { unit: m.unitCharacteristic.toUpperCase() } : {}) };
+          })
+          .catch(() => ({ compound: [] })),
+      );
+    }
+    return cache.get(name)!;
+  };
+}
+
+/**
+ * The InfoObject fields with what they need: compounding parents (before them, and in the key
+ * when they are key fields) and the unit or currency characteristic of a key figure. Fields the
+ * ADSO has already count as present.
+ */
+export async function withRequiredFields(
+  entries: FieldEntry[],
+  keys: string[] | undefined,
+  present: Set<string>,
+  needs: FieldNeeds,
+): Promise<{ entries: FieldEntry[]; keys: string[] | undefined; added: string[] }> {
+  const out: FieldEntry[] = [];
+  const added: string[] = [];
+  const has = (n: string) => present.has(n) || out.some((e) => entryName(e) === n);
+  const parentsOf = async (n: string): Promise<string[]> => {
+    const all: string[] = [];
+    for (const p of (await needs(n)).compound) all.push(...(await parentsOf(p)), p);
+    return [...new Set(all)];
+  };
+  const given = new Set(entries.map(entryName));
+  // One read per InfoObject, in parallel; the reader caches them for the walk below.
+  await Promise.all([...entries.filter((e): e is string => typeof e === 'string'), ...(keys ?? [])].map((n) => needs(n)));
+  for (const e of entries) {
+    if (typeof e === 'string') {
+      const need = await needs(e);
+      for (const p of [...(await parentsOf(e)), ...(need.unit ? [need.unit] : [])]) {
+        if (!has(p) && !given.has(p)) {
+          out.push(p);
+          added.push(p);
+        } else if (!has(p) && given.has(p)) {
+          out.push(entries.find((x) => entryName(x) === p)!);
+        }
+      }
+    }
+    if (!out.some((x) => entryName(x) === entryName(e))) out.push(e);
+  }
+  let newKeys = keys;
+  if (keys) {
+    newKeys = [];
+    for (const k of keys) {
+      for (const p of await parentsOf(k)) if (!newKeys.includes(p)) newKeys.push(p);
+      if (!newKeys.includes(k)) newKeys.push(k);
+    }
+  }
+  return { entries: out, keys: newKeys, added };
 }
 
 /** Apply the desired state to the document; returns the new document and what changed. */
@@ -329,7 +487,11 @@ async function applyDesired(
     : [...[...present].filter((f) => !(d.remove ?? []).includes(f)), ...(d.add ?? []).map(entryName).filter((f) => !present.has(f))];
   const toRemove = [...present].filter((f) => !target.includes(f));
   const toAdd = target.filter((f) => !present.has(f));
-  for (const f of toRemove) out = removeElement(out, f);
+  for (const f of toRemove) {
+    out = removeElement(out, f);
+    // A removed field takes its partition criteria along.
+    out = out.replace(new RegExp(`<partitioningCriteria\\b[^>]*\\bfield="#///${f}"[^>]*/>`, 'g'), '');
+  }
   const props: (FieldProps & { field: string })[] = [];
   if (toAdd.length > 0) {
     // One fresh reader for all InfoObjects: objects written earlier in this call through the
@@ -368,11 +530,13 @@ async function applyDesired(
   }
 
   if (d.label !== undefined && d.label !== current.label) {
-    out = out.replace(/<endUserTexts\b[^>]*\/>/, `<endUserTexts label="${xmlEscape(d.label)}"/>`);
+    out = setAdsoLabel(out, xmlEscape(d.label));
     notes.push('description');
   }
   if (d.preset !== undefined && !current.presets.includes(d.preset)) {
     for (const [a, v] of Object.entries(typePresets[d.preset])) out = setRootAttr(out, a, String(v));
+    // Only the standard type has these; left on, BW keeps reading the object as standard.
+    if (d.preset !== 'standard') for (const a of STANDARD_ONLY) if (current.flags[a] === 'true') out = setRootAttr(out, a, 'false');
     notes.push(`preset ${d.preset}`);
   }
   for (const [k, v] of Object.entries(d.settings ?? {})) {
@@ -380,6 +544,22 @@ async function applyDesired(
     if (!a || current.flags[a] === String(v)) continue;
     out = setRootAttr(out, a, String(v));
     notes.push(`${k.replace('_', ' ')} ${v ? 'on' : 'off'}`);
+  }
+  if (d.partitioning) {
+    // BW shows numeric bounds without leading zeros (000001 → 1).
+    const norm = (s: string) => (/^\d+$/.test(s) ? s.replace(/^0+(?=\d)/, '') : s);
+    const want = d.partitioning.ranges.map((r) => `${norm(r.low)}..${norm(r.high)}`).join(',');
+    const have = current.partitions.map((r) => `${norm(r.low)}..${norm(r.high)}`).join(',');
+    const field = d.partitioning.field.toUpperCase();
+    if (want !== have || (want && current.partitions[0]?.field !== field)) {
+      const keysNow = parseAdso(name, out).keys;
+      const datamart = parseAdso(name, out).presets.includes('datamart');
+      if (want && !datamart && !keysNow.includes(field)) {
+        throw new ToolError('validation', `partitioning: ${field} is not a key field of ADSO ${current.name}; partition on a key field (${keysNow.join(', ') || 'no key'}).`);
+      }
+      out = setPartitioning(out, field, d.partitioning.ranges);
+      notes.push(want ? `partitioned on ${field} (${d.partitioning.ranges.length} ranges)` : 'partitioning removed');
+    }
   }
   if (d.writeInterface !== undefined && d.writeInterface !== current.writeInterface) {
     out = setRootAttr(out, 'pushMode', String(d.writeInterface));
@@ -430,7 +610,9 @@ export const adsoAdapter: ObjectAdapter = {
             '                   CHAR/NUMC need length, DEC precision, CURR/QUAN scale and a currency',
             '                   or unit: fixed (currency "EUR", unit "KG") or reference = the CUKY/UNIT field',
             '  keys             subset of fields (characteristics); empty = no key',
-            '  field_properties list of {field, label, group, aggregation, currency | unit | reference};',
+            '  field_properties list of {field, label, group, aggregation, currency | unit | reference, sid};',
+            '                   sid load | reporting: SIDs of an InfoObject field when loading or at query runtime',
+            '  partitioning     {field (a key field), ranges [{low, high}] in internal format}; ranges [] removes it',
             '                   aggregation only for fields without InfoObject',
             '  settings         {change_log, unique_records, snapshot, planning}: single flags (true | false)',
             '  copy_from        {type: ADSO | RSDS, name, source_system}: take fields, key and settings',
@@ -455,7 +637,9 @@ export const adsoAdapter: ObjectAdapter = {
             ...presetLines(),
             '  info_area        moves the ADSO to this InfoArea',
             '  write_interface  true | false',
-            '  field_properties list of {field, label, group, aggregation, currency | unit | reference};',
+            '  field_properties list of {field, label, group, aggregation, currency | unit | reference, sid};',
+            '                   sid load | reporting: SIDs of an InfoObject field when loading or at query runtime',
+            '  partitioning     {field (a key field), ranges [{low, high}] in internal format}; ranges [] removes it',
             '                   aggregation only for fields without InfoObject',
             '  settings         {change_log, unique_records, snapshot, planning}',
             'Changing fields of an ADSO with data may require remodeling; BW reports this on activation.',
@@ -489,14 +673,22 @@ export const adsoAdapter: ObjectAdapter = {
       const p = keyProblem(preset, upper(s.keys));
       if (p) errors.push(p);
     }
+    const sp = preset && settingsProblem(preset, s.settings);
+    if (sp) errors.push(sp);
     return errors;
   },
 
   async preflight(_client, action, name, spec) {
-    // An update that changes keys or preset without naming the other: check against the ADSO.
-    if (action !== 'update' || !spec || (spec.keys === undefined) === (spec.preset === undefined)) return [];
+    // An update that changes keys or preset without naming the other, or settings that need the
+    // standard type without a preset: check against the ADSO.
+    if (action !== 'update' || !spec) return [];
+    const keyCheck = (spec.keys === undefined) !== (spec.preset === undefined);
+    const settingsCheck = spec.preset === undefined && settingsProblem('other', spec.settings) !== undefined;
+    if (!keyCheck && !settingsCheck) return [];
     try {
       const m = parseAdso(name, (await readDoc(name)).xml);
+      if (settingsCheck && !m.presets.includes('standard')) return [settingsProblem(m.presets[0]!, spec.settings)!];
+      if (!keyCheck) return [];
       const presets = typeof spec.preset === 'string' ? [spec.preset] : m.presets;
       const keys = spec.keys !== undefined ? upper(spec.keys) : m.keys;
       const problems = presets.map((p) => keyProblem(p, keys));
@@ -576,14 +768,16 @@ export const adsoAdapter: ObjectAdapter = {
       spec.write_interface === true,
     );
     const doc = await readDoc(name);
-    const fields = entriesOf(spec.fields);
+    const req = await withRequiredFields(entriesOf(spec.fields), spec.keys !== undefined || !cf ? upper(spec.keys) : undefined, new Set(parseAdso(name, doc.xml).fields.map((f) => f.name)), needsReader());
+    const fields = req.entries;
     const { xml } = await applyDesired(name, doc.xml, {
       // With a template, fields are added to the proposed ones and the key is kept unless given.
       ...(cf ? { add: fields } : { fields }),
-      ...(spec.keys !== undefined || !cf ? { keys: upper(spec.keys) } : {}),
+      ...(req.keys !== undefined ? { keys: req.keys } : {}),
       ...(cf && spec.preset === undefined ? {} : { preset }),
       props: propsOf(spec.field_properties),
       settings: spec.settings as Record<string, boolean> | undefined,
+      partitioning: partitioningOf(spec.partitioning),
     });
     const handle = await save(ctx.client, name, xml, doc.timestamp, ctx.transport);
     const m = parseAdso(name, xml);
@@ -592,6 +786,7 @@ export const adsoAdapter: ObjectAdapter = {
       activation: { lockHandle: handle },
       notes: [
         `${cf ? `from ${cf.type} ${String(cf.name).toUpperCase()}, ` : `${preset}, `}${m.fields.length} fields, key ${m.keys.length ? m.keys.join('+') : 'none'}`,
+        ...(req.added.length ? [`added ${req.added.join(', ')} (needed by other fields)`] : []),
       ],
     };
   },
@@ -607,16 +802,21 @@ export const adsoAdapter: ObjectAdapter = {
       moved.push(`moved from InfoArea ${currentArea ?? '?'} to ${area}`);
       doc = await readDoc(name);
     }
+    const needs = needsReader();
+    const present = new Set(parseAdso(name, doc.xml).fields.map((f) => f.name));
+    const full = spec.fields !== undefined ? await withRequiredFields(entriesOf(spec.fields), spec.keys !== undefined ? upper(spec.keys) : undefined, new Set(), needs) : undefined;
+    const more = await withRequiredFields(entriesOf(spec.fields_add), full ? full.keys : spec.keys !== undefined ? upper(spec.keys) : undefined, present, needs);
     const { xml, notes } = await applyDesired(name, doc.xml, {
-      fields: spec.fields !== undefined ? entriesOf(spec.fields) : undefined,
-      add: entriesOf(spec.fields_add),
+      fields: full?.entries,
+      add: more.entries,
       props: propsOf(spec.field_properties),
       settings: spec.settings as Record<string, boolean> | undefined,
       remove: upper(spec.fields_remove),
-      keys: spec.keys !== undefined ? upper(spec.keys) : undefined,
+      keys: more.keys,
       label: typeof spec.description === 'string' ? spec.description : undefined,
       preset: typeof spec.preset === 'string' ? spec.preset : undefined,
       writeInterface: typeof spec.write_interface === 'boolean' ? spec.write_interface : undefined,
+      partitioning: partitioningOf(spec.partitioning),
     });
     if (xml === doc.xml) return moved.length ? { status: 'changed', activated: locationFromXml(doc.xml).active !== false, notes: moved } : { status: 'unchanged' };
     const handle = await save(ctx.client, name, xml, doc.timestamp, ctx.transport);

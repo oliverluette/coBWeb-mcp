@@ -63,7 +63,8 @@ function dimLabel(d: Rec): string {
   }
   const vp = d['valuePresentation'] as { presentAs: string; textPresentation?: string } | undefined;
   const display = vp ? ` (display ${PRESENT_WORD[vp.presentAs] ?? vp.presentAs}${vp.textPresentation ? `, ${vp.textPresentation} text` : ''})` : '';
-  const name = String(d['infoObjectName'] ?? d['technicalName'] ?? d['description'] ?? '?') + display;
+  const own = d['ownDescription'] ? ` "${d['description']}"` : '';
+  const name = String(d['infoObjectName'] ?? d['technicalName'] ?? d['description'] ?? '?') + own + display;
   // The display hierarchy goes with the characteristic: a filter on a hierarchy node needs it.
   return d['hierarchy'] ? `${name} [${formatDimHierarchy(d['hierarchy'] as DimHierarchy).replace(/^Hierarchy: /, 'hierarchy ').replace(/ \((active|assigned, not active)\)/, (_, x: string) => (x === 'active' ? '' : ', not active'))}]` : name;
 }
@@ -214,6 +215,7 @@ const DESCRIBE_UPDATE = [
   '                text standard|short|medium|long (text type of the display; needs display),',
   '                result_rows always|if_more|never, sorting {by key|text, direction},',
   '                access master_data|posted|relations, cumulate on|off, display_level,',
+  '                description (own text in this query; "default" = the InfoObject text),',
   '                hierarchy {name, active, expand_to_level, …}}]',
   '  settings      {zero_suppression {rows, columns}, result_position {top, left}, sign,',
   '                suppress_repeated_keys, show_scaling_factor, zero_as, document_links, display_hierarchy}',

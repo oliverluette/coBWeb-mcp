@@ -15,7 +15,10 @@ import {
   bwUpdateTransformation,
   targetAggregations,
   type RuleConversion,
+  type LookupPair,
 } from '../legacy/transformation.js';
+import { parseIobj } from './iobj.js';
+import { parseAdso } from './adso.js';
 import { activateObject } from '../engine/activation.js';
 import { bwDelete } from '../legacy/delete.js';
 import { xref } from '../tools/relations.js';
@@ -283,7 +286,11 @@ const RULE: JsonObject = {
     aggregation: { type: 'string', enum: ['SUM', 'MOV', 'MIN', 'MAX', 'NOP'] },
     lookup: {
       type: 'object',
-      properties: { type: { type: 'string', enum: ['ADSO', 'IOBJ'] }, name: { type: 'string' } },
+      properties: {
+        type: { type: 'string', enum: ['ADSO', 'IOBJ'] },
+        name: { type: 'string' },
+        key_mapping: { type: 'object', additionalProperties: { type: 'string' } },
+      },
       required: ['type', 'name'],
       additionalProperties: false,
     },
@@ -488,9 +495,11 @@ interface RuleSpec {
   value?: string;
   formula?: string;
   aggregation?: string;
-  lookup?: { type: string; name: string };
+  lookup?: { type: string; name: string; keyMapping?: Record<string, string> };
   conversion?: RuleConversion;
   unitSource?: string;
+  /** Lookup: each key field of the lookup object with the source field that fills it. */
+  lookupPairs?: LookupPair[];
 }
 
 function rulesOf(spec: Spec): RuleSpec[] {
@@ -504,7 +513,7 @@ function rulesOf(spec: Spec): RuleSpec[] {
       formula: r.formula !== undefined ? String(r.formula) : undefined,
       aggregation: r.aggregation !== undefined ? String(r.aggregation).toUpperCase() : undefined,
       sources: Array.isArray(r.sources) ? r.sources.map((x) => String(x).toUpperCase()) : undefined,
-      lookup: r.lookup ? { type: String((r.lookup as JsonObject).type).toUpperCase(), name: String((r.lookup as JsonObject).name).toUpperCase() } : undefined,
+      lookup: r.lookup ? lookupOf(r.lookup as JsonObject) : undefined,
       conversion: r.conversion
         ? {
             type: (r.conversion as JsonObject).type as 'currency' | 'unit',
@@ -515,6 +524,61 @@ function rulesOf(spec: Spec): RuleSpec[] {
       unitSource: r.unit_source !== undefined ? String(r.unit_source).toUpperCase() : undefined,
     };
   });
+}
+
+function lookupOf(l: JsonObject): NonNullable<RuleSpec['lookup']> {
+  const km = l.key_mapping as Record<string, unknown> | undefined;
+  return {
+    type: String(l.type).toUpperCase(),
+    name: String(l.name).toUpperCase(),
+    ...(km ? { keyMapping: Object.fromEntries(Object.entries(km).map(([k, v]) => [k.toUpperCase(), String(v).toUpperCase()])) } : {}),
+  };
+}
+
+/**
+ * The key fields a lookup reads the object by: an InfoObject by itself and the characteristics
+ * it is compounded to, a DataStore object by its key. `problem` says why the object cannot be
+ * read from.
+ */
+export async function lookupKeys(type: string, name: string): Promise<{ keys: string[]; pure: string[]; problem?: string }> {
+  if (type === 'IOBJ') {
+    const m = parseIobj(name, (await freshRead(`/sap/bw/modeling/iobj/${bwSeg(name.toLowerCase())}/a`, MEDIA_TYPES['iobj'])).body);
+    return { keys: [...m.compound, name], pure: [] };
+  }
+  const m = parseAdso(name, (await freshRead(`/sap/bw/modeling/adso/${bwSeg(name.toLowerCase())}/a`, MEDIA_TYPES['adso'])).body);
+  const pure = m.fields.filter((f) => !f.infoObject).map((f) => f.name);
+  // BW refuses these as lookup objects ("DataStore object … not possible").
+  const unreadable = m.presets.find((p) => p === 'staging_inbound_only' || p === 'staging_compress');
+  if (unreadable) {
+    return { keys: m.keys, pure, problem: `ADSO ${name} (preset ${unreadable}) cannot be read by a lookup; use one with preset standard, staging_reporting, datamart or direct_update` };
+  }
+  if (m.keys.length === 0) return { keys: [], pure, problem: `ADSO ${name} has no key; a lookup reads by key` };
+  return { keys: m.keys, pure };
+}
+
+/**
+ * Bind every key field of the lookup object to a source field: key_mapping first, then
+ * `source` (for the key named like the object, or the only key), then a source field of the
+ * same name. Returns the pairs or what is missing.
+ */
+export function bindLookupKeys(keys: string[], sourceFields: string[], r: RuleSpec): { pairs: LookupPair[] } | { error: string } {
+  const mapping = r.lookup?.keyMapping ?? {};
+  const unknownKeys = Object.keys(mapping).filter((k) => !keys.includes(k));
+  if (unknownKeys.length) return { error: `key_mapping names ${unknownKeys.join(', ')}, but the keys of ${r.lookup?.name} are ${keys.join(', ')}` };
+  const main = keys.length === 1 ? keys[0] : keys.find((k) => k === r.lookup?.name);
+  const pairs: LookupPair[] = [];
+  const missing: string[] = [];
+  for (const key of keys) {
+    const source = mapping[key] ?? (r.source && key === main ? r.source : undefined) ?? (sourceFields.includes(key) ? key : undefined);
+    if (source === undefined) missing.push(key);
+    else pairs.push({ key, source });
+  }
+  if (missing.length) {
+    return { error: `key ${missing.join(', ')} of ${r.lookup?.name} has no source field; name one in lookup.key_mapping {${missing.map((k) => `"${k}": "<source field>"`).join(', ')}}` };
+  }
+  const unknownSources = sourceFields.length ? pairs.filter((p) => !sourceFields.includes(p.source)).map((p) => p.source) : [];
+  if (unknownSources.length) return { error: `${unknownSources.join(', ')} is not a field of the source` };
+  return { pairs };
 }
 
 function checkRules(rules: unknown, errors: string[]): void {
@@ -529,7 +593,7 @@ function checkRules(rules: unknown, errors: string[]): void {
     if (r.value !== undefined && r.type !== undefined && r.type !== 'constant') errors.push(`rules: ${t}: value only for type constant`);
     if (r.formula !== undefined && r.type !== undefined && r.type !== 'formula') errors.push(`rules: ${t}: formula only for type formula`);
     if (r.source !== undefined && r.type !== undefined && !['direct', 'lookup', 'routine'].includes(String(r.type))) errors.push(`rules: ${t}: source only for direct, lookup or routine`);
-    if (r.type === 'lookup' && (r.lookup === undefined || r.source === undefined)) errors.push(`rules: ${t}: a lookup needs source (the key field) and lookup {type, name}`);
+    if (r.type === 'lookup' && r.lookup === undefined) errors.push(`rules: ${t}: a lookup needs lookup {type, name}`);
     if (r.lookup !== undefined && r.type !== 'lookup') errors.push(`rules: ${t}: lookup only for type lookup`);
     if (r.conversion !== undefined && (r.type ?? 'direct') !== 'direct') errors.push(`rules: ${t}: conversion only for direct rules`);
     if (r.conversion !== undefined && r.unit_source !== undefined) errors.push(`rules: ${t}: give either conversion or unit_source`);
@@ -564,8 +628,10 @@ function ruleMatches(current: TrfnRule | undefined, aggregation: string | undefi
       return current.kind === 'formula' && norm(current.detail) === norm(r.formula);
     case 'no_update':
       return current.kind === 'no update';
-    case 'lookup':
-      return /lookup/.test(current.kind) && current.sources.includes(r.source ?? '') && new RegExp(`\\b${r.lookup?.name ?? '#'}\\b`).test(current.raw ?? '');
+    case 'lookup': {
+      const wanted = (r.lookupPairs ?? (r.source ? [{ key: r.source, source: r.source }] : [])).map((p) => p.source).sort().join(',');
+      return /lookup/.test(current.kind) && [...current.sources].sort().join(',') === wanted && new RegExp(`\\b${r.lookup?.name ?? '#'}\\b`).test(current.raw ?? '');
+    }
     case 'routine':
       return current.kind === 'routine' && current.sources.includes(r.source ?? '');
   }
@@ -593,6 +659,13 @@ async function applyRules(ctx: { client: BwClient; transport?: string }, name: s
   const notes: string[] = [];
   let handle: string | undefined;
   for (const r of rules) {
+    if (r.type === 'lookup' && r.lookup) {
+      const { keys, pure, problem } = await lookupKeys(r.lookup.type, r.lookup.name);
+      if (problem) throw new ToolError('validation', `Rule for ${r.target}: ${problem}. Nothing was saved for this rule.`, 'Use a DataStore object with an active table or an InfoObject as lookup.');
+      const bound = bindLookupKeys(keys, model?.source.fields ?? [], r);
+      if ('error' in bound) throw new ToolError('validation', `Rule for ${r.target}: ${bound.error}. Nothing was saved for this rule.`, 'bw_read(type="TRFN", part="fields") lists the source fields.');
+      r.lookupPairs = bound.pairs.map((p) => (pure.includes(p.key) ? { ...p, infoObject: false } : p));
+    }
     const current = model?.rules.find((x) => x.targets.includes(r.target));
     if (model && ruleMatches(current, aggr.get(r.target), r) && extrasMatch(current, r)) continue;
     const further = r.type === 'formula' ? r.sources : undefined;
@@ -601,6 +674,7 @@ async function applyRules(ctx: { client: BwClient; transport?: string }, name: s
         await bwUpdateTransformation(
           ctx.client, name, ['direct', 'lookup', 'routine'].includes(r.type) ? r.source : undefined, r.target, r.type, r.formula, r.value,
           r.lookup?.name, r.lookup?.type, ctx.transport, further?.length ? further : undefined, r.unitSource, r.conversion, r.aggregation,
+          true, r.lookupPairs,
         ),
       ) as { success?: boolean; message?: string; lock_handle?: string };
     let res = await write();
@@ -649,7 +723,9 @@ export const trfnAdapter: ObjectAdapter = {
             '    value        for constant',
             '    formula      for formula, BW formula syntax, e.g. "PRICE * 2"',
             '    aggregation  for key figures: SUM | MOV | MIN | MAX | NOP',
-            '    lookup       for lookup: {type: ADSO | IOBJ, name}; source = the key field',
+            '    lookup       for lookup: {type: ADSO | IOBJ, name, key_mapping {KEY: source field}};',
+            '                 every key of the object (InfoObject with its compounding, ADSO key)',
+            '                 is bound, by default to the source field of the same name',
             '    conversion   for direct: {type: currency | unit, name of the translation type,',
             '                 source_field holding the source currency/unit}',
             '    unit_source  for direct: field with the currency/unit of a key figure',

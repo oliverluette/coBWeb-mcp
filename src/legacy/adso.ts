@@ -119,6 +119,33 @@ export function setRootAttr( // coBWeb: exported
 }
 
 /**
+ * coBWeb: the part of the document that belongs to the ADSO itself, from the end of the root tag
+ * to its first child with a text of its own (tlogoProperties or a field). Fields carry
+ * <endUserTexts> as well, so the ADSO's description is looked for only here.
+ */
+export function adsoHead(xml: string): { start: number; end: number } {
+  const start = xml.search(/<adso:dataStore\b/);
+  const rootEnd = start < 0 ? 0 : xml.indexOf('>', start) + 1;
+  const rest = xml.slice(rootEnd).search(/<(?:tlogoProperties|element|keyElement|dimension)\b/);
+  return { start: rootEnd, end: rest < 0 ? xml.length : rootEnd + rest };
+}
+
+/** coBWeb: the ADSO's own description (not a field's), still XML-escaped. */
+export function adsoLabelRaw(xml: string): string {
+  const { start, end } = adsoHead(xml);
+  return xml.slice(start, end).match(/<endUserTexts\b[^>]*\blabel="([^"]*)"/)?.[1] ?? '';
+}
+
+/** coBWeb: set the ADSO's own description; adds the element when the ADSO has none. */
+export function setAdsoLabel(xml: string, escapedLabel: string): string {
+  const { start, end } = adsoHead(xml);
+  const head = xml.slice(start, end);
+  const tag = `<endUserTexts label="${escapedLabel}"/>`;
+  const newHead = /<endUserTexts\b[^>]*\/>/.test(head) ? head.replace(/<endUserTexts\b[^>]*\/>/, tag) : `${tag}${head}`;
+  return xml.slice(0, start) + newHead + xml.slice(end);
+}
+
+/**
  * Resolved per call, not once at import: discovery runs lazily on the first tool call and
  * rewrites MEDIA_TYPES, which a module-level constant would never see. Binding it early
  * pins the hardcoded fallback for the whole process, so a backend on a lower resource
@@ -244,7 +271,7 @@ export function summarizeAdso(adsoName: string, status: string, xml: string): st
 
   // ── Section 1: General ────────────────────────────────────────────────────
   const name = strAttr('name') || adsoName;
-  const rawDesc = xml.match(/<endUserTexts label="([^"]*)"/)?.[1] ?? '';
+  const rawDesc = adsoLabelRaw(xml); // coBWeb: the ADSO's own text, never a field's
   const desc = rawDesc
     .replace(/&quot;/g, '"').replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&apos;/g, "'");

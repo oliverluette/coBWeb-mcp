@@ -12,6 +12,7 @@ import { bwCreateInfoObject, bwUpdateInfoObject, kyfTypeFor, type AttributeDef, 
 import { bwMoveObject } from '../legacy/infoarea.js';
 import { bwDelete } from '../legacy/delete.js';
 import { hierarchyList } from './hierarchy.js';
+import { activateObject } from '../engine/activation.js';
 import type { JsonObject } from '../catalog/tools.js';
 import {
   documentStatus,
@@ -61,9 +62,11 @@ const PROPS: JsonObject = {
   description_display: { type: 'string', enum: ['short', 'long'] },
   short_description: { type: 'string' },
   lower_case: { type: 'boolean' },
-  hierarchies: { type: 'boolean' },
+  // true | false, or {version_dependent, intervals} (hierarchies on); checked by hierarchyOptionsOf.
+  hierarchies: {},
   compound: { type: 'array', items: { type: 'string' } },
   currency: { type: 'string' },
+  unit_characteristic: { type: 'string' },
   unit: { type: 'string' },
   aggregation: { type: 'string', enum: ['SUM', 'MAX', 'MIN'] },
   // InfoObject names (display attributes) or {name, navigation, time_dependent}; checked by checkAttributes.
@@ -108,7 +111,7 @@ function checkAttributes(v: unknown, errors: string[]): void {
 
 const TEXTS: JsonObject = {
   type: 'object',
-  properties: { short: { type: 'boolean' }, medium: { type: 'boolean' }, long: { type: 'boolean' }, language_dependent: { type: 'boolean' } },
+  properties: { short: { type: 'boolean' }, medium: { type: 'boolean' }, long: { type: 'boolean' }, language_dependent: { type: 'boolean' }, time_dependent: { type: 'boolean' }, extra_long: { type: 'boolean' } },
   additionalProperties: false,
 };
 
@@ -128,7 +131,11 @@ export function textTypesOf(v: unknown, errors: string[] = []): TextTypes | fals
   const e = validateArgs(TEXTS, o).errors;
   for (const m of e) errors.push(`texts.${m}`);
   if (e.length) return undefined;
-  const t = { short: o.short === true, medium: o.medium === true, long: o.long === true, languageDependent: o.language_dependent === true };
+  const t = { short: o.short === true, medium: o.medium === true, long: o.long === true, languageDependent: o.language_dependent === true, timeDependent: o.time_dependent === true, extraLong: o.extra_long === true };
+  if (t.extraLong && !t.long) {
+    errors.push('texts.extra_long: only together with long');
+    return undefined;
+  }
   if (!t.short && !t.medium && !t.long) {
     errors.push('texts: choose at least one of short, medium, long (or texts: false for none)');
     return undefined;
@@ -136,7 +143,37 @@ export function textTypesOf(v: unknown, errors: string[] = []): TextTypes | fals
   return t;
 }
 
-const textKey = (t: TextTypes | false | undefined) => (t ? `${t.short}|${t.medium}|${t.long}|${t.languageDependent}` : 'none');
+const textKey = (t: TextTypes | false | undefined) => (t ? `${t.short}|${t.medium}|${t.long}|${t.languageDependent}|${t.timeDependent === true}|${t.extraLong === true}` : 'none');
+
+/** Time dependency of hierarchies as the spec names it, and as the document has it. */
+const TIME_DEPENDENCY: Record<string, string> = { none: 'NONE', hierarchy: 'TIME_DEPENDENT', structure: 'TIME_DEPENDENT_STRUCTURE' };
+
+const HIERARCHY_OPTIONS: JsonObject = {
+  type: 'object',
+  properties: { version_dependent: { type: 'boolean' }, intervals: { type: 'boolean' }, time_dependent: { type: 'string', enum: ['none', 'hierarchy', 'structure'] }, sign_reversal: { type: 'boolean' } },
+  additionalProperties: false,
+};
+
+/** hierarchies as given: on/off, and the options when it is an object (which means on). */
+export function hierarchyOptionsOf(v: unknown, errors: string[] = []): { on: boolean; versionDependent?: boolean; intervals?: boolean; timeDependency?: string; signReversal?: boolean } | undefined {
+  if (v === undefined) return undefined;
+  if (typeof v === 'boolean') return { on: v };
+  if (!v || typeof v !== 'object' || Array.isArray(v)) {
+    errors.push('hierarchies: true | false | {version_dependent, intervals}');
+    return undefined;
+  }
+  const e = validateArgs(HIERARCHY_OPTIONS, v as JsonObject).errors;
+  for (const m of e) errors.push(`hierarchies.${m}`);
+  if (e.length) return undefined;
+  const o = v as JsonObject;
+  return {
+    on: true,
+    ...(typeof o.version_dependent === 'boolean' ? { versionDependent: o.version_dependent } : {}),
+    ...(typeof o.intervals === 'boolean' ? { intervals: o.intervals } : {}),
+    ...(typeof o.time_dependent === 'string' ? { timeDependency: TIME_DEPENDENCY[o.time_dependent]! } : {}),
+    ...(typeof o.sign_reversal === 'boolean' ? { signReversal: o.sign_reversal } : {}),
+  };
+}
 
 /** Properties a reference characteristic takes over from the characteristic it refers to. */
 const FROM_REFERENCE = ['data_type', 'length', 'conversion_routine', 'master_data', 'texts', 'lower_case', 'hierarchies', 'compound', 'attributes'];
@@ -150,7 +187,7 @@ const CREATE: JsonObject = { type: 'object', properties: PROPS, required: ['kind
 const UPDATE: JsonObject = { type: 'object', properties: PROPS, additionalProperties: false };
 
 const CHA_ONLY = ['length', 'conversion_routine', 'master_data', 'texts', 'lower_case', 'hierarchies', 'compound', 'attributes', 'reference'];
-const KYF_ONLY = ['currency', 'unit', 'aggregation'];
+const KYF_ONLY = ['currency', 'unit', 'unit_characteristic', 'aggregation'];
 
 export interface IobjModel {
   name: string;
@@ -163,6 +200,8 @@ export interface IobjModel {
   keyfigureType?: string;
   currency?: string;
   unit?: string;
+  /** Unit characteristic (0CURRENCY, 0UNIT) that gives the currency or unit per record. */
+  unitCharacteristic?: string;
   aggregation?: string;
   conversion?: string;
   lowerCase: boolean;
@@ -178,6 +217,10 @@ export interface IobjModel {
   /** The short description was maintained on its own (shortDescriptionSet). */
   shortDescriptionSet: boolean;
   hierarchies: boolean;
+  hierarchyVersionDependent: boolean;
+  hierarchyIntervals: boolean;
+  hierarchyTimeDependency: string;
+  hierarchySignReversal: boolean;
   compound: string[];
   attributes: string[];
   attributeDetails: IobjAttribute[];
@@ -191,7 +234,7 @@ function textTypesFromXml(xml: string): TextTypes | undefined {
   const tag = xml.match(/<textProperties\b[^>]*>/)?.[0] ?? '';
   const on = (a: string) => new RegExp(`\\b${a}="true"`).test(tag);
   if (!on('withTexts') && !/<textTable\b[^>]*\bstatus="A"/.test(xml)) return undefined;
-  const t = { short: on('shortTextAvailable'), medium: on('mediumTextAvailable'), long: on('longTextAvailable'), languageDependent: on('languageDependentTextAvailable') };
+  const t = { short: on('shortTextAvailable'), medium: on('mediumTextAvailable'), long: on('longTextAvailable'), languageDependent: on('languageDependentTextAvailable'), timeDependent: on('timeDependentTextAvailable'), extraLong: on('longTextXLAvailable') };
   return t.short || t.medium || t.long ? t : undefined;
 }
 
@@ -210,6 +253,7 @@ export function parseIobj(name: string, xml: string): IobjModel {
     keyfigureType: xml.match(/\bkeyfigureType="([^"]*)"/)?.[1],
     currency: el('fixedCurrency') || undefined,
     unit: el('fixedUnit') || undefined,
+    unitCharacteristic: xml.match(/<unitCurrencyInfoObjectRef\b[^>]*\bname="([^"]+)"/)?.[1],
     aggregation: el('aggregationType') || undefined,
     conversion: xml.match(/<\w+:infoObject\b[^>]*\bconversionRoutine="([^"]*)"/)?.[1] || undefined,
     lowerCase: /\bwithLowerCaseLetters="true"/.test(xml),
@@ -221,6 +265,10 @@ export function parseIobj(name: string, xml: string): IobjModel {
     shortDescription: el('shortDescription') !== undefined ? xmlDecode(el('shortDescription')!) : undefined,
     shortDescriptionSet: /<\w+:infoObject\b[^>]*\bshortDescriptionSet="true"/.test(xml),
     hierarchies: /<hierarchyProperties\b[^>]*\bwithHierarchies="true"/.test(xml),
+    hierarchyVersionDependent: /<hierarchyProperties\b[^>]*\bversionDependent="true"/.test(xml),
+    hierarchyIntervals: /<hierarchyProperties\b[^>]*\binvervalsPermitted="true"/.test(xml),
+    hierarchyTimeDependency: xml.match(/<hierarchyProperties\b[^>]*\btimeDependency="([^"]*)"/)?.[1] ?? 'NONE',
+    hierarchySignReversal: /<hierarchyProperties\b[^>]*\breverseSignForNodes="true"/.test(xml),
     compound: [...xml.matchAll(/<compoundParent\b[^>]*\bname="([^"]+)"/g)].map((m) => m[1]),
     attributes: [...xml.matchAll(/<attribute\w*\b[^>]*\bname="([^"]+)"/g)].map((m) => m[1]),
     attributeDetails: [...xml.matchAll(/<attributeN\b[^>]*>/g)].map((m) => ({
@@ -240,13 +288,14 @@ function typeLine(m: IobjModel): string {
     const parts = [`${m.dataType}${size}${m.keyfigureType ? ` (keyfigureType ${m.keyfigureType})` : ''}`];
     if (m.currency) parts.push(`fixed currency ${m.currency}`);
     if (m.unit) parts.push(`fixed unit ${m.unit}`);
+    if (m.unitCharacteristic) parts.push(`${m.dataType === 'QUAN' ? 'unit' : 'currency'} per record from ${m.unitCharacteristic}`);
     if (m.aggregation) parts.push(`aggregation ${m.aggregation}`);
     return parts.join(', ');
   }
   const yn = (b: boolean) => (b ? 'yes' : 'no');
   const t = m.textTypes;
   const texts = t
-    ? `texts ${[t.short ? 'short' : '', t.medium ? 'medium' : '', t.long ? 'long' : ''].filter(Boolean).join('+')} (${t.languageDependent ? 'language-dependent' : 'language-independent'})`
+    ? `texts ${[t.short ? 'short' : '', t.medium ? 'medium' : '', t.long ? 'long' : ''].filter(Boolean).join('+')} (${t.languageDependent ? 'language-dependent' : 'language-independent'}${t.timeDependent ? ', time-dependent' : ''}${t.extraLong ? ', extra-long' : ''})`
     : `texts ${yn(m.texts)}`;
   return [
     ...(m.reference ? [`reference to ${m.reference}`] : []),
@@ -255,7 +304,7 @@ function typeLine(m: IobjModel): string {
     `master data ${yn(m.masterData)}`,
     texts,
     `lower case ${yn(m.lowerCase)}`,
-    ...(m.hierarchies ? ['hierarchies yes'] : []),
+    ...(m.hierarchies ? [`hierarchies yes${m.hierarchyVersionDependent ? ', version-dependent' : ''}${m.hierarchyIntervals ? ', with intervals' : ''}${m.hierarchyTimeDependency === 'TIME_DEPENDENT' ? ', time-dependent' : m.hierarchyTimeDependency === 'TIME_DEPENDENT_STRUCTURE' ? ', time-dependent structure' : ''}${m.hierarchySignReversal ? ', sign reversal' : ''}`] : []),
   ].join(', ');
 }
 
@@ -304,12 +353,15 @@ export const iobjAdapter: ObjectAdapter = {
       '  data_type     CHAR (default) | NUMC | DATE | TIME',
       '  length        1..250, default 10 (not for DATE/TIME)',
       '  master_data, lower_case, hierarchies   true | false (default false);',
-      '                hierarchies: the characteristic may have hierarchies (type HIER)',
-      '  texts         true (short texts only) | false | {short, medium, long, language_dependent}',
-      '                (booleans, language_dependent default false); long texts hold 60 characters',
+      '                hierarchies: the characteristic may have hierarchies (type HIER);',
+      '                or {version_dependent, intervals, time_dependent none|hierarchy|structure,',
+      '                sign_reversal} (hierarchies on)',
+      '  texts         true (short texts only) | false | {short, medium, long, language_dependent,',
+      '                time_dependent, extra_long (with long)} (booleans, default false)',
       '  conversion_routine   default ALPHA for CHAR/NUMC',
       '  compound      list of characteristics this one is compounded to',
-      '  attributes    characteristics as attributes: names (display) or {name, navigation, time_dependent};',
+      '  attributes    InfoObjects as attributes: names (display) or {name, navigation, time_dependent};',
+      '                key figures, units and time characteristics only as display attributes;',
       '                the complete list, [] removes all',
       ...(action === 'create'
         ? [
@@ -320,7 +372,9 @@ export const iobjAdapter: ObjectAdapter = {
         : []),
       'key_figure:',
       '  data_type     AMOUNT | QUANTITY | NUMBER (default) | INTEGER | DATE | TIME',
-      '  currency      ISO code, e.g. EUR (required for AMOUNT)',
+      '  currency      ISO code, e.g. EUR (required for AMOUNT unless unit_characteristic)',
+      '  unit_characteristic  currency or unit per record from a unit characteristic, e.g. 0CURRENCY',
+      '                (AMOUNT) or 0UNIT (QUANTITY), instead of a fixed currency or unit',
       '  unit          e.g. KG (required for QUANTITY)',
       '  aggregation   SUM (default) | MAX | MIN',
       'both:',
@@ -330,7 +384,7 @@ export const iobjAdapter: ObjectAdapter = {
       'Currencies are checked against TCURC and units against T006 before writing.',
     ];
     if (action === 'update') {
-      lines.push('update can change description, short_description, description_display, info_area (moves it), currency, unit, lower_case, hierarchies, texts (as far as BW allows) and attributes. kind, data_type, length and reference of an existing InfoObject cannot change; delete and recreate it while no provider uses it. An update activates the InfoObject.');
+      lines.push('update can change description, short_description, description_display, info_area (moves it), currency, unit, unit_characteristic, master_data, lower_case, hierarchies, texts (as far as BW allows) and attributes. kind, data_type, length and reference of an existing InfoObject cannot change; delete and recreate it while no provider uses it. An update activates the InfoObject.');
     }
     lines.push(
       'Examples',
@@ -363,13 +417,17 @@ export const iobjAdapter: ObjectAdapter = {
       for (const k of CHA_ONLY) if (s[k] !== undefined) errors.push(`${k}: only for characteristics`);
       const bwType = dt ? KYF_TYPES[dt] : 'DEC';
       if (dt && !bwType) errors.push(`data_type: ${dt} is not a key figure type; use AMOUNT, QUANTITY, NUMBER, INTEGER, DATE or TIME`);
-      if (bwType === 'CURR' && action === 'create' && s.currency === undefined) errors.push('currency: required for an AMOUNT key figure, e.g. "EUR"');
-      if (bwType === 'QUAN' && action === 'create' && s.unit === undefined) errors.push('unit: required for a QUANTITY key figure, e.g. "KG"');
+      const uc = s.unit_characteristic !== undefined;
+      if (bwType === 'CURR' && action === 'create' && s.currency === undefined && !uc) errors.push('currency: required for an AMOUNT key figure, e.g. "EUR", or unit_characteristic (e.g. 0CURRENCY)');
+      if (bwType === 'QUAN' && action === 'create' && s.unit === undefined && !uc) errors.push('unit: required for a QUANTITY key figure, e.g. "KG", or unit_characteristic (e.g. 0UNIT)');
+      if (uc && (s.currency !== undefined || s.unit !== undefined)) errors.push('unit_characteristic: give either it or a fixed currency/unit');
+      if (uc && action === 'create' && bwType !== 'CURR' && bwType !== 'QUAN') errors.push('unit_characteristic: only for AMOUNT and QUANTITY key figures');
       if (s.currency !== undefined && bwType !== 'CURR') errors.push('currency: only for AMOUNT key figures');
       if (s.unit !== undefined && bwType !== 'QUAN') errors.push('unit: only for QUANTITY key figures');
     }
     checkAttributes(s.attributes, errors);
     textTypesOf(s.texts, errors);
+    hierarchyOptionsOf(s.hierarchies, errors);
     if (typeof s.short_description === 'string' && s.short_description.length > 20) errors.push('short_description: at most 20 characters');
     if (s.reference !== undefined) {
       if (action === 'create' && kind !== 'KYF') {
@@ -380,7 +438,7 @@ export const iobjAdapter: ObjectAdapter = {
     }
     if (typeof s.unit === 'string' && !/^[A-Z0-9%/_-]{1,3}$/i.test(s.unit)) errors.push('unit: a unit of measure of 1–3 characters (T006), e.g. KG');
     if (typeof s.currency === 'string' && !/^[A-Z]{3}$/i.test(s.currency)) {
-      errors.push('currency: a 3-letter ISO code such as EUR; a currency InfoObject (0CURRENCY) is not supported yet');
+      errors.push('currency: a 3-letter ISO code such as EUR; for a currency characteristic (0CURRENCY) use unit_characteristic');
     }
     return errors;
   },
@@ -390,6 +448,7 @@ export const iobjAdapter: ObjectAdapter = {
     const refs: ObjectRef[] = [];
     if (typeof spec.info_area === 'string') refs.push({ type: 'AREA', name: spec.info_area.toUpperCase() });
     if (typeof spec.reference === 'string') refs.push({ type: 'IOBJ', name: spec.reference.toUpperCase() });
+    if (typeof spec.unit_characteristic === 'string') refs.push({ type: 'IOBJ', name: spec.unit_characteristic.toUpperCase() });
     if (Array.isArray(spec.compound)) for (const c of spec.compound) refs.push({ type: 'IOBJ', name: String(c).toUpperCase() });
     for (const a of attributesOf(spec.attributes)) refs.push({ type: 'IOBJ', name: a.name });
     return refs;
@@ -410,6 +469,15 @@ export const iobjAdapter: ObjectAdapter = {
       const unit = spec.unit.toUpperCase();
       if ((await tableHas(client, 't006', 'msehi', unit)) === false) {
         problems.push(`unit ${unit} does not exist (table T006); create it in transaction CUNI or use an existing one, or model the key figure as NUMBER without a unit`);
+      }
+    }
+    if (typeof spec.unit_characteristic === 'string' && !call.spec('IOBJ', spec.unit_characteristic.toUpperCase())) {
+      const uc = spec.unit_characteristic.toUpperCase();
+      try {
+        const type = (await readXml(uc)).match(/<infoObjectType>([^<]*)<\/infoObjectType>/)?.[1];
+        if (type !== 'UNI') problems.push(`unit_characteristic: ${uc} is not a unit or currency characteristic (it is ${type ?? '?'}); use one such as 0CURRENCY or 0UNIT`);
+      } catch (err) {
+        if (!isNotFound(err)) throw err;
       }
     }
     if (action === 'create' && typeof spec.reference === 'string') {
@@ -474,6 +542,7 @@ export const iobjAdapter: ObjectAdapter = {
           aggregation_type: typeof spec.aggregation === 'string' ? spec.aggregation : undefined,
           fixed_currency: typeof spec.currency === 'string' ? spec.currency.toUpperCase() : undefined,
           fixed_unit: typeof spec.unit === 'string' ? spec.unit.toUpperCase() : undefined,
+          unit_infoobject: typeof spec.unit_characteristic === 'string' ? spec.unit_characteristic.toUpperCase() : undefined,
           bex_description: displayOf(spec),
           short_description: typeof spec.short_description === 'string' ? spec.short_description : undefined,
           package: ctx.package,
@@ -483,6 +552,7 @@ export const iobjAdapter: ObjectAdapter = {
       const notes = [`key figure ${kyfTypeFor(ost).keyfigureType}`];
       if (spec.currency) notes.push(`fixed currency ${String(spec.currency).toUpperCase()}`);
       if (spec.unit) notes.push(`fixed unit ${String(spec.unit).toUpperCase()}`);
+      if (spec.unit_characteristic) notes.push(`${ost === 'QUAN' ? 'unit' : 'currency'} from ${String(spec.unit_characteristic).toUpperCase()}`);
       return { status: 'created', activation: { lockHandle: res.lockHandle ?? '' }, notes };
     }
     const chaType = dt ? CHA_TYPES[dt] : 'CHAR';
@@ -504,7 +574,7 @@ export const iobjAdapter: ObjectAdapter = {
         ...(reference ? { referenced_infoobject: reference } : {}),
         bex_description: displayOf(spec),
         short_description: typeof spec.short_description === 'string' ? spec.short_description : undefined,
-        with_hierarchies: spec.hierarchies === true,
+        with_hierarchies: hierarchyOptionsOf(spec.hierarchies)?.on === true,
         lower_case: typeof spec.lower_case === 'boolean' ? spec.lower_case : undefined,
         compound_infoobjects: Array.isArray(spec.compound) ? spec.compound.map(String) : undefined,
         package: ctx.package,
@@ -514,6 +584,13 @@ export const iobjAdapter: ObjectAdapter = {
     const attributes = attributesOf(spec.attributes);
     if (attributes.length > 0) {
       // The attribute list is written on the saved characteristic; that update also activates it.
+      // The characteristic is activated first: the attributes written onto its first, never
+      // activated version did not reliably become active (the answer said active, BW kept it
+      // inactive).
+      if (res.lockHandle) {
+        const act = await activateObject(ctx.client, 'iobj', name, res.lockHandle, ctx.transport);
+        if (!act.ok) throw new ToolError('backend', `IOBJ ${name} saved but not activated: ${act.messages.join(' / ')}`, 'Check the compounding characteristics with bw_read, then bw_activate.');
+      }
       // The create lock has to go first: the update takes its own lock and activates in another session.
       await ctx.client.unlock('iobj', name.toLowerCase()).catch(() => undefined);
       await bwUpdateInfoObject(ctx.client, { name, attributes: attributes.map(toLegacyAttribute), transport: ctx.transport });
@@ -548,20 +625,46 @@ export const iobjAdapter: ObjectAdapter = {
       args.description = spec.description;
       changed = true;
     }
-    if (typeof spec.currency === 'string' && spec.currency.toUpperCase() !== current.currency) {
+    if (typeof spec.currency === 'string' && (spec.currency.toUpperCase() !== current.currency || current.unitCharacteristic)) {
       args.fixed_currency = spec.currency.toUpperCase();
       changed = true;
     }
-    if (typeof spec.unit === 'string' && spec.unit.toUpperCase() !== current.unit) {
+    if (typeof spec.unit === 'string' && (spec.unit.toUpperCase() !== current.unit || current.unitCharacteristic)) {
       args.fixed_unit = spec.unit.toUpperCase();
+      changed = true;
+    }
+    if (typeof spec.unit_characteristic === 'string' && spec.unit_characteristic.toUpperCase() !== current.unitCharacteristic) {
+      if (current.kind !== 'KYF' || (current.dataType !== 'CURR' && current.dataType !== 'QUAN')) {
+        throw new ToolError('validation', `${name.toUpperCase()}: unit_characteristic only for amount and quantity key figures.`);
+      }
+      args.unit_infoobject = spec.unit_characteristic.toUpperCase();
       changed = true;
     }
     if (typeof spec.lower_case === 'boolean' && spec.lower_case !== current.lowerCase) {
       args.lower_case = spec.lower_case;
       changed = true;
     }
-    if (typeof spec.hierarchies === 'boolean' && spec.hierarchies !== current.hierarchies) {
-      args.hierarchies = spec.hierarchies;
+    const hier = hierarchyOptionsOf(spec.hierarchies);
+    if (hier && hier.on !== current.hierarchies) {
+      args.hierarchies = hier.on;
+      changed = true;
+    }
+    if (
+      hier &&
+      ((hier.versionDependent !== undefined && hier.versionDependent !== current.hierarchyVersionDependent) ||
+        (hier.intervals !== undefined && hier.intervals !== current.hierarchyIntervals) ||
+        (hier.timeDependency !== undefined && hier.timeDependency !== current.hierarchyTimeDependency) ||
+        (hier.signReversal !== undefined && hier.signReversal !== current.hierarchySignReversal))
+    ) {
+      args.hierarchy_options = { versionDependent: hier.versionDependent, intervals: hier.intervals, timeDependency: hier.timeDependency, signReversal: hier.signReversal };
+      changed = true;
+    }
+    if (typeof spec.master_data === 'boolean' && spec.master_data !== current.masterData) {
+      if (current.reference) throw new ToolError('validation', `${name.toUpperCase()} refers to ${current.reference}; its master data are those of ${current.reference}.`);
+      if (!spec.master_data && attributesOf(spec.attributes ?? current.attributeDetails).length > 0) {
+        throw new ToolError('validation', `${name.toUpperCase()} has attributes; master data can only be switched off without them.`, 'Give attributes: [] in the same spec.');
+      }
+      args.master_data = spec.master_data;
       changed = true;
     }
     if (spec.attributes !== undefined && attributeKey(attributesOf(spec.attributes)) !== attributeKey(current.attributeDetails)) {
@@ -596,7 +699,6 @@ export const iobjAdapter: ObjectAdapter = {
     const same = (a: unknown, b: unknown) => String(a ?? '').toUpperCase() === String(b ?? '').toUpperCase();
     const moveTo = typeof spec.info_area === 'string' && !same(spec.info_area, current.infoArea) ? spec.info_area.toUpperCase() : undefined;
     const differs = [
-      typeof spec.master_data === 'boolean' && spec.master_data !== current.masterData ? 'master_data' : '',
       typeof spec.conversion_routine === 'string' && !same(spec.conversion_routine, current.conversion) ? `conversion_routine (is ${current.conversion ?? 'none'})` : '',
       typeof spec.aggregation === 'string' && !same(spec.aggregation, current.aggregation) ? `aggregation (is ${current.aggregation})` : '',
       Array.isArray(spec.compound) && spec.compound.map((c) => String(c).toUpperCase()).join(',') !== current.compound.join(',') ? 'compound' : '',

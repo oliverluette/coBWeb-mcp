@@ -3,12 +3,20 @@
 // Kept close to the original on purpose: these are the proven write paths of the BW modeling API.
 // Changes for coBWeb are marked "coBWeb:". The object adapters in src/objects/ call into this module.
 
-import { BwClient, MEDIA_TYPES, createClientFromEnv, bwSeg } from '../bw/client.js';
+import { BwClient, MEDIA_TYPES, createClientFromEnv, bwSeg, decodeXmlEntities } from '../bw/client.js';
 
 /**
  * Parse all <atom:title> entries from an activation/atom feed response.
  * Used to extract success messages and deactivated DTP names.
  */
+/** coBWeb: the messages of a check or activation feed with their severity. */
+export function parseCheckMessages(xml: string): { type: string; text: string }[] {
+  return [...xml.matchAll(/<atom:entry\b[\s\S]*?<\/atom:entry>/g)].map((m) => ({
+    type: m[0].match(/\bmessageType="([^"]*)"/)?.[1] ?? 'Information',
+    text: decodeXmlEntities(m[0].match(/<atom:title>([^<]*)<\/atom:title>/)?.[1] ?? ''),
+  })).filter((m) => m.text);
+}
+
 export function parseActivationMessages(xml: string): string[] {
   const messages: string[] = [];
   const regex = /<atom:title>([^<]+)<\/atom:title>/g;

@@ -1,6 +1,7 @@
 /**
  * Data transfer process (DTPA): read.
  */
+import { SETTINGS_SCHEMA, applyDtpSettings, checkSettings, readDtpSettings, settingsChanges, settingsLines, type DtpSettings } from './dtp-settings.js';
 import { MEDIA_TYPES, bwSeg, freshRead, type BwClient } from '../bw/client.js';
 import { bwCreateDtp, bwSetDtpFilterRoutine, bwUpdateDtp, handlesDuplicates, parseDtpXml, type DtpFilterSelectionInput, type DtpInfo } from '../legacy/dtp.js';
 import { bwDelete } from '../legacy/delete.js';
@@ -127,6 +128,9 @@ export const dtpaReader: ObjectReader = {
     const { xml, status } = await readDoc(name);
     if (detail === 'raw') return xml;
     const info = parseDtpXml(xml, status);
+    if (part?.toLowerCase() === 'settings') {
+      return answer([summarizeDtp(name, xml, info, 'head').split('\n').slice(0, 2).join('\n'), ...settingsLines(xml)].join('\n'), 'cobweb.dtpa/1', dtpData(name, xml, info));
+    }
     return answer(summarizeDtp(name, xml, info, part), 'cobweb.dtpa/1', dtpData(name, xml, info));
   },
 };
@@ -204,6 +208,7 @@ const UPDATE: JsonObject = {
     filter: FILTER,
     semantic_group: GROUP,
     overwrite_same_key: { type: 'boolean' },
+    settings: SETTINGS_SCHEMA,
     filter_routine: {
       type: 'object',
       properties: { field: { type: 'string' }, code: { type: 'string' }, global_code: { type: 'string' } },
@@ -533,6 +538,9 @@ export const dtpaAdapter: ObjectAdapter = {
             '  filter       as in create; the list of a field replaces its filter, values [] clears it',
             '  semantic_group  complete list of fields; [] removes the semantic group',
             '  overwrite_same_key  true | false (DTPs into attributes or texts of an InfoObject)',
+            '  settings     {package_size, parallel_extraction, parallel_processes, hana_execution,',
+            '               error_handling cancel|cancel_track|red|green, errors_per_package};',
+            '               bw_read(part="settings") shows the current ones',
             '  filter_routine  {field, code, global_code}: ABAP filter routine of one source field;',
             '               code = the routine body (no FORM/ENDFORM), global_code = global declarations.',
             '               Generated, activated and attached in the same call.',
@@ -549,6 +557,8 @@ export const dtpaAdapter: ObjectAdapter = {
     const errors = validateArgs(action === 'create' ? CREATE : UPDATE, s).errors;
     if (typeof s.description === 'string' && s.description.length > 60) errors.push('description: at most 60 characters');
     checkFilters(s.filter, errors);
+    if (s.settings && typeof s.settings === 'object') checkSettings(s.settings as DtpSettings, errors);
+    if (action === 'create' && s.settings !== undefined) errors.push('settings: change them with an update after the create');
     if (action === 'create') {
       const src = flowEnd(s.source);
       if (src.type === 'RSDS' && !src.sourceSystem) errors.push('source.source_system: required for a DataSource');
@@ -683,6 +693,14 @@ export const dtpaAdapter: ObjectAdapter = {
         notes.push(spec.overwrite_same_key ? 'overwrites the same key in a package' : 'same key in a package not overwritten');
       }
     }
+    const settings = spec.settings as DtpSettings | undefined;
+    if (settings) {
+      const changes = settingsChanges(xml, settings);
+      if (changes.length) {
+        args.adjust_xml = (doc) => applyDtpSettings(doc, settings);
+        notes.push(...changes);
+      }
+    }
     if (notes.length > 0) {
       const res = JSON.parse(await bwUpdateDtp(ctx.client, args)) as { success?: boolean; message?: string };
       if (res.success === false) throw new ToolError('backend', res.message ?? 'DTP update failed');
@@ -713,6 +731,18 @@ export const dtpaAdapter: ObjectAdapter = {
     }
     if (notes.length === 0) return { status: 'unchanged' };
     const after = await readDoc(name);
+    if (settings) {
+      // BW drops settings this DTP does not admit without an error; say so instead of "changed".
+      const kept = readDtpSettings(after.xml);
+      const dropped = (Object.keys(settings) as (keyof DtpSettings)[]).filter((k) => settings[k] !== undefined && settings[k] !== kept[k]);
+      if (dropped.length) {
+        throw new ToolError(
+          'validation',
+          `DTP ${name}: BW did not keep ${dropped.map((k) => `${k} ${String(settings[k])} (it is ${String(kept[k])})`).join(', ')}; BW does not admit this for this DTP${dropped.includes('hana_execution') ? ' (a transformation that runs in SAP HANA needs SAP HANA execution)' : ''}.`,
+          'The other changes are saved; bw_read(type="DTPA", part="settings") shows the current settings.',
+        );
+      }
+    }
     return objectStatus(after.xml) === 'active' ? { status: 'changed', activated: true, notes } : { status: 'changed', activation: { lockHandle: '' }, notes };
   },
 

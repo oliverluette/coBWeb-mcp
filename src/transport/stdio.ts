@@ -7,7 +7,7 @@
  * then fail with a configuration hint.
  */
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { createClientFromEnv } from '../bw/client.js';
+import { createClientFromEnv, endAllSessions } from '../bw/client.js';
 import { ensureMediaTypes } from '../bw/discovery.js';
 import { ensurePlatform } from '../bw/platform.js';
 import { loadConfig } from '../config.js';
@@ -33,6 +33,18 @@ async function main(): Promise<void> {
   const server = createServer({ config });
   await server.connect(new StdioServerTransport());
   log('info', `coBWeb-mcp ${VERSION} started (profile ${config.profile})`);
+
+  // The host ends the server by closing stdin or with a signal: end the BW sessions first, so
+  // they and their locks do not wait for the session timeout in BW.
+  let stopping = false;
+  const stop = (): void => {
+    if (stopping) return;
+    stopping = true;
+    void endAllSessions().finally(() => process.exit(0));
+  };
+  process.stdin.on('close', stop);
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
 }
 
 main().catch((err) => {

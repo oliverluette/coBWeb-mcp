@@ -522,7 +522,8 @@ export async function withQueryDocument(
   queryName: string,
   mutate: (xml: string) => string,
   corrNr?: string,
-): Promise<{ messages: string[] }> {
+  opts: { skipUnchanged?: boolean } = {},
+): Promise<{ messages: string[]; unchanged?: boolean }> {
   const nameLower = queryName.toLowerCase();
   const path = `/sap/bw/modeling/query/${bwSeg(nameLower)}/a`;
 
@@ -530,6 +531,12 @@ export async function withQueryDocument(
   const timestamp = getResult.headers['timestamp'];
   if (!timestamp) {
     throw new Error(`No timestamp header on GET ${path} — cannot do optimistic locking.`);
+  }
+
+  // coBWeb: a change that leaves the document as it is is not saved (same spec → unchanged).
+  if (opts.skipUnchanged) {
+    const current = stripCheckMarkers(getResult.body);
+    if (mutate(current) === current) return { messages: [], unchanged: true };
   }
 
   const csrf = await client.getCsrfToken();

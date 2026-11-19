@@ -31,6 +31,7 @@ export const POLICY: Readonly<Record<string, OpClass>> = {
   'bw_monitor.query_stats': 'read',
   'bw_run.run_dtp': 'execute',
   'bw_run.start_chain': 'execute',
+  'bw_run.restart_step': 'execute',
   'bw_run.activate_request': 'execute',
   'bw_run.delete_request': 'execute',
   'bw_run.delete_data': 'execute',

@@ -988,6 +988,17 @@ export async function bwRunDtp(dtpName: string): Promise<string> {
   // coBWeb: the server answers 201 even when no request was created; the request id is then
   // all zeros and the body carries the error messages of the start.
   const messages = runMessages(response.body);
+  // coBWeb: without a request and without any message but "no data", nothing was there to load
+  // (a delta whose source requests were all transferred): an outcome, not an error.
+  if (!/[1-9]/.test(requestId) && messages.every((m) => NO_DATA.test(m))) {
+    return JSON.stringify({
+      success: true,
+      dtp_name: dtpUpper,
+      request_id: null,
+      no_new_data: true,
+      message: `DTP ${dtpUpper}: nothing loaded, the source has no new data for this DTP; BW created no request${messages.length ? ` (${messages.join(' / ')})` : ''}.`,
+    });
+  }
   if (!/[1-9]/.test(requestId)) {
     return JSON.stringify({
       success: false,
@@ -1010,6 +1021,9 @@ export async function bwRunDtp(dtpName: string): Promise<string> {
   });
 }
 
+/** coBWeb: messages that only say there was nothing to load. */
+export const NO_DATA = /no (?:more |new )?data|keine (?:neuen |weiteren )?daten|RSDHA454|RSBK257/i;
+
 /** coBWeb: the message titles of the atom feed an executerun answers with. */
 export function runMessages(body: string): string[] {
   return [...(body ?? '').matchAll(/<atom:entry\b[\s\S]*?<atom:title[^>]*>([^<]*)<\/atom:title>/g)]
@@ -1031,6 +1045,8 @@ export interface UpdateDtpArgs {
   semantic_group_fields?: string;
   /** coBWeb: master data target: overwrite records with the same key within a data package. */
   handle_duplicate_records?: boolean;
+  /** coBWeb: a last change of the document before it is saved (execution settings). */
+  adjust_xml?: (xml: string) => string;
   transport?: string;
   transport_lock_holder?: string;
 }
@@ -1184,6 +1200,7 @@ export async function bwUpdateDtp(
     if (args.handle_duplicate_records !== undefined) {
       putXml = setHandleDuplicates(putXml, args.handle_duplicate_records);
     }
+    if (args.adjust_xml) putXml = args.adjust_xml(putXml); // coBWeb
 
     // PUT on a fresh stateless client — Eclipse uses a separate stateless session for PUT
     const putClient = createClientFromEnv();

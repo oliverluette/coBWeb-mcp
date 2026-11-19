@@ -6,7 +6,8 @@
  * object is left locked for the activation. The legacy write paths handle the details that make
  * this work (field-name prefixes of the sources, technical fields, name usage, field groups).
  */
-import { bwSeg, freshRead, type BwClient } from '../bw/client.js';
+import { MEDIA_TYPES, bwSeg, freshRead, type BwClient } from '../bw/client.js';
+import { parseIobj } from './iobj.js';
 import { validateArgs } from '../format/validate.js';
 import { ToolError } from '../format/errors.js';
 import {
@@ -16,6 +17,7 @@ import {
   bwUpdateCompositeProviderJoin,
   bwUpdateCompositeProviderMapping,
   bwUpdateCompositeProviderFields,
+  bwSetNavigationAttributes,
   bwUpdateCompositeProviderGroup,
   bwUpdateCompositeProviderSettings,
   extractProviderNameFromInput,
@@ -90,6 +92,7 @@ const FIELD_PROPERTY: JsonObject = {
     group: { type: 'string' },
     name_usage: { type: 'string', enum: ['direct', 'unique_name'] },
     aggregation: { type: 'string', enum: ['SUM', 'MAX', 'MIN', 'NO1', 'NO2', 'NOP'] },
+    navigation_attributes: { type: 'array', items: { type: 'string' } },
   },
   required: ['field'],
   additionalProperties: false,
@@ -142,6 +145,54 @@ interface InputSpec {
   fields?: string[];
 }
 
+/** The characteristics an InfoObject is compounded to; [] for a field without InfoObject. */
+function compoundReader(): (name: string) => Promise<string[]> {
+  const cache = new Map<string, Promise<string[]>>();
+  return (name) => {
+    if (!cache.has(name)) {
+      cache.set(
+        name,
+        freshRead(`/sap/bw/modeling/iobj/${bwSeg(name.toLowerCase())}/a`, MEDIA_TYPES['iobj'])
+          .then((r) => parseIobj(name, r.body).compound.map((c) => c.toUpperCase()))
+          .catch(() => []),
+      );
+    }
+    return cache.get(name)!;
+  };
+}
+
+/**
+ * The fields of an input with the characteristics they are compounded to: a compounded
+ * characteristic cannot be in a CompositeProvider without its parents. Parents come first.
+ */
+export async function withCompoundParents(fields: string[], compound: (name: string) => Promise<string[]>): Promise<{ fields: string[]; added: string[] }> {
+  const out: string[] = [];
+  const added: string[] = [];
+  const visit = async (f: string): Promise<void> => {
+    if (out.includes(f)) return;
+    for (const p of await compound(f)) await visit(p);
+    out.push(f);
+    if (!fields.includes(f)) added.push(f);
+  };
+  for (const f of fields) await visit(f);
+  return { fields: out, added };
+}
+
+/** Inputs with explicit fields get the compounding parents of those fields. */
+async function completeInputs(inputs: InputSpec[], compound: (name: string) => Promise<string[]>, notes: string[]): Promise<InputSpec[]> {
+  const out: InputSpec[] = [];
+  for (const i of inputs) {
+    if (!i.fields) {
+      out.push(i);
+      continue;
+    }
+    const r = await withCompoundParents(i.fields, compound);
+    if (r.added.length) notes.push(`added compounding ${r.added.join(', ')} for ${i.provider}`);
+    out.push({ ...i, fields: r.fields });
+  }
+  return out;
+}
+
 function inputsOf(v: unknown): InputSpec[] {
   if (!Array.isArray(v)) return [];
   return v.map((i: JsonObject) => ({
@@ -164,6 +215,8 @@ export interface HcprField {
   nameUsage?: 'direct' | 'unique_name';
   /** Aggregation of a key figure field (SUM, MAX, MIN, NO1, NO2, NOP). */
   aggregation?: string;
+  /** Navigation attributes switched on for this InfoObject field (attribute names). */
+  navigationAttributes: string[];
 }
 
 export interface HcprModel {
@@ -210,6 +263,7 @@ export function parseHcpr(name: string, xml: string): HcprModel {
       group: attr(attrs, 'dimension')?.replace(/^#\/\/\//, '').replace(/\u00a7$/, ''),
       nameUsage: attr(attrs, 'infoObjectName') ? (attr(inline, 'globalElementName') ? 'direct' : 'unique_name') : undefined,
       aggregation: aggregation && aggregation !== 'NONE' ? aggregation : undefined,
+      navigationAttributes: [...body.matchAll(/<navigationAttribute\b[^>]*\binfoObjectName="[^"_]*__([^"]+)"/g)].map((n) => n[1]),
     });
   }
   const inputs = [...xml.matchAll(/<input\b([^>]*)>([\s\S]*?)<\/input>/g)].map((m) => ({
@@ -272,7 +326,7 @@ export function summarizeHcpr(m: HcprModel, part?: string, detail: 'summary' | '
   const fields = [
     `Fields (${m.fields.length}, key figures marked #):`,
     ...m.fields.map((f) => {
-      const extra = [f.aggregation && f.aggregation !== 'SUM' ? `[aggregation ${f.aggregation}]` : '', ...(full ? [f.group ? `[group ${f.group}]` : '', f.nameUsage === 'unique_name' ? '[unique name]' : ''] : [])].filter(Boolean).join(' ');
+      const extra = [f.aggregation && f.aggregation !== 'SUM' ? `[aggregation ${f.aggregation}]` : '', f.navigationAttributes.length ? `[navigation ${f.navigationAttributes.join(', ')}]` : '', ...(full ? [f.group ? `[group ${f.group}]` : '', f.nameUsage === 'unique_name' ? '[unique name]' : ''] : [])].filter(Boolean).join(' ');
       return `  ${f.keyFigure ? '#' : ' '} ${f.name.padEnd(n)}  ${`${f.dataType} ${f.size}`.trim().padEnd(10)}  ${f.label}${extra ? `  ${extra}` : ''}`.trimEnd();
     }),
   ];
@@ -315,6 +369,7 @@ export function hcprData(m: HcprModel) {
       size: f.size || null,
       aggregation: f.aggregation ?? null,
       group: f.group ?? null,
+      navigation_attributes: f.navigationAttributes,
     })),
     joins: m.joins.map((j) => ({ left: j.left, right: j.right, type: j.type, on: j.on })),
   };
@@ -532,7 +587,8 @@ export const hcprAdapter: ObjectAdapter = {
       return { status: 'created', activation: { lockHandle: await ctx.client.lock('hcpr', name) }, notes: [`copied from HCPR ${from}`] };
     }
     const view = spec.view === 'join' ? 'join' : 'union';
-    const inputs = inputsOf(spec.inputs);
+    const createNotes: string[] = [];
+    const inputs = await completeInputs(inputsOf(spec.inputs), compoundReader(), createNotes);
     let handle = '';
     if (view === 'union') {
       // A union shell may start empty; each input is then attached with its mappings.
@@ -557,15 +613,16 @@ export const hcprAdapter: ObjectAdapter = {
       const on = joinPairs(spec.join as JsonObject);
       const left = inputs[0].fields ? { ...inputs[0], fields: [...new Set([...inputs[0].fields, ...on.map((p) => p.left)])] } : inputs[0];
       handle = (await setMappings(ctx.client, name, aliases[0], left, ctx.transport)) || handle;
-      const existing = new Set(parseHcpr(name, await readXml(name)).fields.map((f) => f.name));
-      const right = await rightJoinMappings(inputs[1], on, existing);
+      // Only fields another input already feeds are taken; a field nothing feeds is reused.
+      const fed = new Set(parseHcpr(name, await readXml(name)).inputs.flatMap((i) => i.targets));
+      const right = await rightJoinMappings(inputs[1], on, fed);
       handle = (await setMappings(ctx.client, name, aliases[1], inputs[1], ctx.transport, right)) || handle;
       handle = (await setJoin(ctx.client, name, aliases[0], aliases[1], spec.join as JsonObject, ctx.transport)) || handle;
     }
     return {
       status: 'created',
       activation: { lockHandle: handle },
-      notes: [`${view}, inputs ${inputsOf(spec.inputs).map((i) => i.provider).join(' + ')}`],
+      notes: [`${view}, inputs ${inputsOf(spec.inputs).map((i) => i.provider).join(' + ')}`, ...createNotes],
     };
   },
 
@@ -604,7 +661,8 @@ export const hcprAdapter: ObjectAdapter = {
     if (Object.keys(settings).length > 0) {
       done(await bwUpdateCompositeProviderSettings(ctx.client, name, { ...settings, transport: ctx.transport }), Object.keys(settings).map(label).join(', '));
     }
-    for (const input of [...inputsOf(spec.inputs), ...inputsOf(spec.inputs_add)]) {
+    const compound = compoundReader();
+    for (const input of await completeInputs([...inputsOf(spec.inputs), ...inputsOf(spec.inputs_add)], compound, notes)) {
       if (present.has(input.provider)) continue;
       handle = (await addInput(ctx.client, name, input, ctx.transport)).handle || handle || '';
       notes.push(`added input ${input.provider}`);
@@ -641,6 +699,11 @@ export const hcprAdapter: ObjectAdapter = {
     const toAdd = (Array.isArray(spec.fields_add) ? spec.fields_add : []).map((f) => String(f).toUpperCase()).filter((f) => !fieldNames.has(f));
     if (toAdd.length > 0) done(await bwUpdateCompositeProvider(ctx.client, name, toAdd.join(','), 'add_field', undefined, ctx.transport), `added ${toAdd.join(', ')}`);
     const toRemove = (Array.isArray(spec.fields_remove) ? spec.fields_remove : []).map((f) => String(f).toUpperCase()).filter((f) => fieldNames.has(f));
+    // A characteristic that a remaining field is compounded to cannot go.
+    for (const f of [...fieldNames].filter((n) => !toRemove.includes(n))) {
+      const needed = (await compound(f)).filter((p) => toRemove.includes(p));
+      if (needed.length) throw new ToolError('validation', `fields_remove: ${f} is compounded to ${needed.join(', ')}; remove ${f} as well or keep ${needed.join(', ')}.`);
+    }
     if (toRemove.length > 0) done(await bwUpdateCompositeProvider(ctx.client, name, toRemove.join(','), 'remove_field', undefined, ctx.transport), `removed ${toRemove.join(', ')}`);
 
     for (const g of Array.isArray(spec.groups) ? (spec.groups as JsonObject[]) : []) {
@@ -662,6 +725,25 @@ export const hcprAdapter: ObjectAdapter = {
       const aggregation = typeof fp.aggregation === 'string' ? fp.aggregation : undefined;
       if (aggregation && cur && !cur.keyFigure) throw new ToolError('validation', `field_properties ${field}: aggregation applies to key figures only.`);
       if (aggregation && cur?.infoObject) throw new ToolError('validation', `field_properties ${field}: the aggregation of InfoObject ${cur.infoObject} comes from the InfoObject; only fields without InfoObject take their own.`);
+      if (Array.isArray(fp.navigation_attributes)) {
+        const want = (fp.navigation_attributes as unknown[]).map((a) => String(a).toUpperCase());
+        if (!cur?.infoObject) throw new ToolError('validation', `field_properties ${field}: navigation attributes only for a field with InfoObject.`);
+        if ([...want].sort().join(',') !== [...cur.navigationAttributes].sort().join(',')) {
+          const ioXml = (await freshRead(`/sap/bw/modeling/iobj/${bwSeg(cur.infoObject.toLowerCase())}/a`, MEDIA_TYPES['iobj'])).body;
+          const io = parseIobj(cur.infoObject, ioXml);
+          const offered = io.attributeDetails.filter((a) => a.navigation);
+          const unknown = want.filter((a) => !offered.some((o) => o.name === a));
+          if (unknown.length) {
+            throw new ToolError('validation', `field_properties ${field}: ${unknown.join(', ')} ${unknown.length === 1 ? 'is not a navigation attribute' : 'are not navigation attributes'} of ${cur.infoObject}; it has ${offered.map((o) => o.name).join(', ') || 'none'}.`);
+          }
+          const labels = new Map([...ioXml.matchAll(/<attributeN\b[^>]*>/g)].map((m) => [m[0].match(/\bname="([^"]+)"/)?.[1] ?? '', m[0].match(/\bdescription="([^"]*)"/)?.[1] ?? '']));
+          done(
+            await bwSetNavigationAttributes(ctx.client, name, field, want.map((a) => ({ name: a, label: xmlDecode(labels.get(a) ?? a) })), ctx.transport),
+            `${field} navigation ${want.join(', ') || 'none'}`,
+          );
+        }
+        if (fp.group === undefined && fp.name_usage === undefined && fp.aggregation === undefined) continue;
+      }
       if (
         cur &&
         (group === undefined || cur.group?.toUpperCase() === group) &&

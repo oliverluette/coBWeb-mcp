@@ -5,7 +5,7 @@
  */
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult } from '@modelcontextprotocol/sdk/types.js';
-import { createClientFromEnv } from '../bw/client.js';
+import { createClientFromEnv, inCallScope } from '../bw/client.js';
 import { catalogEntry, type JsonObject } from '../catalog/tools.js';
 import type { Config } from '../config.js';
 import { ToolError, classify, errorText } from '../format/errors.js';
@@ -106,7 +106,8 @@ export async function callTool(name: string, rawArgs: Record<string, unknown> | 
     checkDenied(offered, value, state);
     const handler = state.handlers[name];
     if (!handler) throw whyNotOffered(name, state);
-    const result = await handler(value, state.context);
+    // The BW sessions the call opens end with it, except one still holding a lock.
+    const result = await inCallScope(() => handler(value, state.context));
     const text = textOf(result);
     log('debug', `${name} ok in ${Date.now() - started} ms, ${text.length} chars`);
     // The size cap applies to the text only; structured data is complete.

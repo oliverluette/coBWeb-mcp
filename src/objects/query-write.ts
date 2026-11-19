@@ -78,6 +78,7 @@ const CHARACTERISTIC: JsonObject = {
     access: { type: 'string', enum: ['master_data', 'relations', 'posted', 'dimension', 'default'] },
     cumulate: { type: 'string', enum: ['on', 'off', 'default'] },
     display_level: { type: 'string', enum: ['simple', 'normal', 'detailed', 'default'] },
+    description: { type: 'string' },
     sorting: {
       type: 'object',
       properties: { by: { type: 'string', enum: ['key', 'text', 'default'] }, direction: { type: 'string', enum: ['ascending', 'descending'] }, attribute: { type: 'string' } },
@@ -494,6 +495,7 @@ function characteristicSpec(c: Rec): CharacteristicSpec {
     ...(c['access'] ? { access_type: ACCESS[String(c['access'])] as never } : {}),
     ...(c['cumulate'] ? { cumulate: c['cumulate'] as never } : {}),
     ...(c['display_level'] ? { display_level: LEVEL[String(c['display_level'])] as never } : {}),
+    ...(typeof c['description'] === 'string' ? { description: c['description'] } : {}),
     ...(sort ? { sorting: { by: BY[String(sort['by'])], ...(sort['direction'] ? { direction: DIR[String(sort['direction'])] } : {}), ...(sort['attribute'] ? { sort_by_characteristic: String(sort['attribute']).toUpperCase() } : {}) } as never } : {}),
     ...(h
       ? {
@@ -615,8 +617,8 @@ export async function applyQueryUpdate(
     notes.push(`filter ${filter.map((f) => f.infoobject).join(', ')}`);
   }
   if (Array.isArray(s['characteristics']) && s['characteristics'].length) {
-    ok(await bwUpdateQueryCharacteristic(client, { query_name: name, characteristics: (s['characteristics'] as Rec[]).map(characteristicSpec), ...(transport ? { transport } : {}) }), 'Characteristics');
-    notes.push(`characteristics ${(s['characteristics'] as Rec[]).map((c) => String(c['field']).toUpperCase()).join(', ')}`);
+    const res = ok(await bwUpdateQueryCharacteristic(client, { query_name: name, characteristics: (s['characteristics'] as Rec[]).map(characteristicSpec), ...(transport ? { transport } : {}) }), 'Characteristics');
+    if (res['unchanged'] !== true) notes.push(`characteristics ${(s['characteristics'] as Rec[]).map((c) => String(c['field']).toUpperCase()).join(', ')}`);
   }
   const settings = settingsArgs(q, name, s['settings'] as Rec | undefined, skipDescription ? undefined : (s['description'] as string | undefined));
   if (settings) {

@@ -22,6 +22,7 @@ import { bwRunDtp } from '../legacy/dtp.js';
 import { bwMoveObject } from '../legacy/infoarea.js';
 import { bwGetProcessChainRunDetail, bwListProcessChainLastStatus, bwListProcessChainRuns } from '../legacy/process_chain_monitor.js';
 import { bwStartProcessChain } from '../legacy/process_chain_run.js';
+import { restartChainStep } from './chain-restart.js';
 import { bwPushData } from '../legacy/push.js';
 import { bwQueryStatistics } from '../legacy/query_statistics.js';
 import { bwGetRemodelingRequest, bwListRemodelingRequests, bwRunRemodeling, type RemodelingAction } from '../legacy/remodeling.js';
@@ -46,6 +47,18 @@ function need(args: JsonObject, key: string, what: string): string {
   const v = str(args[key]);
   if (!v) throw new ToolError('validation', `${what} needs ${key}.`);
   return v;
+}
+
+/**
+ * A request TSN as BW shows it: 23 digits (date, time and a counter). Checked before any read:
+ * the request endpoints answer a malformed one with the whole process history.
+ */
+export function requestTsn(v: string, what: string): string {
+  const tsn = v.trim();
+  if (!/^\d{23}$/.test(tsn)) {
+    throw new ToolError('validation', `${what}: "${v}" is not a request TSN (23 digits, e.g. 20261119154754000023000); nothing was read.`, 'bw_monitor(what="requests", name=<provider>) lists the requests with their TSN.');
+  }
+  return tsn;
 }
 
 // ── Boundaries ────────────────────────────────────────────────────────────────
@@ -340,7 +353,7 @@ export async function bwMonitor(args: JsonObject, ctx: HandlerContext): Promise<
     case 'requests':
       return bwListRequests(client, need(args, 'name', 'requests (the target)').toUpperCase(), up(args['target_type']) ?? 'ADSO', str(args['storage']) ?? 'AQ,AX,AT', status ?? 'N,GG,GR,YG,RR,YR,RG,U,Y,X', limit ?? 3, since);
     case 'request':
-      return bwGetRequest(client, need(args, 'id', 'request (the request TSN)'), str(args['storage']) ?? 'AQ', args['detail'] === 'raw' ? 'raw' : 'text');
+      return bwGetRequest(client, requestTsn(need(args, 'id', 'request (the request TSN)'), 'request'), str(args['storage']) ?? 'AQ', args['detail'] === 'raw' ? 'raw' : 'text');
     case 'remodeling':
       return id
         ? bwGetRemodelingRequest(client, need(args, 'name', 'remodeling details (the InfoProvider)').toUpperCase(), id, str(args['request']), true, args['detail'] === 'raw' ? 'raw' : 'text')
@@ -429,16 +442,20 @@ export async function bwRun(args: JsonObject, ctx: HandlerContext): Promise<stri
     case 'start_chain':
       await inBounds(ctx, client, 'RSPC', name);
       return bwStartProcessChain(client, name, num(args['wait_seconds'], 0));
+    case 'restart_step':
+      await inBounds(ctx, client, 'RSPC', name);
+      return restartChainStep(client, name, need(args, 'id', 'restart_step (the log id of the run)'), str(args['step']));
     case 'activate_request':
       await inBounds(ctx, client, 'ADSO', name);
-      return runAnswer(await bwActivateRequest(need(args, 'id', 'activate_request (the request TSN)'), str(args['storage']) ?? 'AQ'));
+      return runAnswer(await bwActivateRequest(requestTsn(need(args, 'id', 'activate_request (the request TSN)'), 'activate_request'), str(args['storage']) ?? 'AQ'));
     case 'delete_request': {
       const type = (up(args['target_type']) ?? 'ADSO') as BwType;
       if (!isBwType(type)) throw new ToolError('validation', `target_type ${type} is not a coBWeb type.`);
       await inBounds(ctx, client, type, name);
       if (!id && args['all_requests'] !== true) throw new ToolError('validation', 'delete_request needs id (the request TSN) or all_requests=true.');
+      const tsn = id ? requestTsn(id, 'delete_request') : id;
       try {
-        return runAnswer(await bwDeleteRequest(client, id, str(args['storage']) ?? 'AQ', name, type, args['all_requests'] === true));
+        return runAnswer(await bwDeleteRequest(client, tsn, str(args['storage']) ?? 'AQ', name, type, args['all_requests'] === true));
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (type === 'ADSO' && /cannot be rolled back/i.test(msg)) {

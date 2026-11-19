@@ -88,8 +88,15 @@ export function validateKyfArgs(args: {
   object_specific_data_type?: string;
   fixed_currency?: string;
   fixed_unit?: string;
+  unit_infoobject?: string;
 }): void {
   const ost = (args.object_specific_data_type ?? 'DEC').toUpperCase();
+  // coBWeb: the currency or unit can come per record from a unit characteristic instead.
+  if (args.unit_infoobject) {
+    if (ost !== 'CURR' && ost !== 'QUAN') throw new Error('unit_infoobject applies to amount and quantity key figures only.');
+    if (args.fixed_currency || args.fixed_unit) throw new Error('Give either a fixed currency/unit or unit_infoobject, not both.');
+    return;
+  }
   if (args.fixed_currency !== undefined) {
     const cur = args.fixed_currency.trim().toUpperCase();
     if (!/^[A-Z]{3}$/.test(cur)) {
@@ -119,6 +126,21 @@ export function validateKyfArgs(args: {
   }
 }
 
+/**
+ * coBWeb: the currency or unit of a key figure from a unit characteristic (e.g. 0CURRENCY,
+ * 0UNIT), per record. Removes a fixed currency or unit; BW keeps only one of the two.
+ */
+export function setUnitInfoObject(xml: string, unitIobj: string): string {
+  const out = xml.replace(/<fixedCurrency>[^<]*<\/fixedCurrency>/, '').replace(/<fixedUnit>[^<]*<\/fixedUnit>/, '');
+  const ref = `<unitCurrencyInfoObjectRef name="${unitIobj.toUpperCase()}" infoObjectType="UNI"/>`;
+  return /<unitCurrencyInfoObjectRef\b[^>]*\/>/.test(out) ? out.replace(/<unitCurrencyInfoObjectRef\b[^>]*\/>/, ref) : out.replace('</infoObjectType>', `</infoObjectType>${ref}`);
+}
+
+/** coBWeb: a fixed currency or unit replaces a unit characteristic. */
+function clearUnitInfoObject(xml: string): string {
+  return xml.replace(/<unitCurrencyInfoObjectRef\b[^>]*\bname="[^"]*"[^>]*\/>/, '<unitCurrencyInfoObjectRef infoObjectType="CHA"/>');
+}
+
 // ── CHA: lower case flag (RSDCHABAS-LOWERCASE) ───────────────────────────────
 
 /**
@@ -135,6 +157,30 @@ export function setHierarchies(xml: string, on: boolean): string {
   });
 }
 
+/** coBWeb: hierarchy options (RSDCHABAS HIEVERFL, HIEINTFL); the attribute name carries BW's spelling. */
+export function setHierarchyOptions(xml: string, o: { versionDependent?: boolean; intervals?: boolean; timeDependency?: string; signReversal?: boolean }): string {
+  return xml.replace(/<hierarchyProperties\b([^>]*?)(\/?)>/, (_m, attrs: string, close: string) => {
+    let a = attrs;
+    const set = (name: string, v: boolean | undefined) => {
+      if (v === undefined) return;
+      a = new RegExp(`\\b${name}="`).test(a) ? a.replace(new RegExp(`\\b${name}="[^"]*"`), `${name}="${v}"`) : `${a} ${name}="${v}"`;
+    };
+    set('versionDependent', o.versionDependent);
+    set('invervalsPermitted', o.intervals);
+    set('reverseSignForNodes', o.signReversal);
+    if (o.timeDependency !== undefined) {
+      a = /\btimeDependency="/.test(a) ? a.replace(/\btimeDependency="[^"]*"/, `timeDependency="${o.timeDependency}"`) : `${a} timeDependency="${o.timeDependency}"`;
+    }
+    return `<hierarchyProperties${a}${close}>`;
+  });
+}
+
+/** coBWeb: switch master data (attributes and their tables) of a characteristic. */
+export function setMasterData(xml: string, on: boolean): string {
+  if (/<masterDataProperties\b[^>]*\bwithMasterData="/.test(xml)) return xml.replace(/(<masterDataProperties\b[^>]*?\bwithMasterData=")[^"]*"/, `$1${on}"`);
+  return xml.replace(/<masterDataProperties\b/, `<masterDataProperties withMasterData="${on}"`);
+}
+
 export function setLowerCase(xml: string, lowerCase: boolean): string {
   if (/\bwithLowerCaseLetters="/.test(xml)) {
     return xml.replace(/\bwithLowerCaseLetters="[^"]*"/, `withLowerCaseLetters="${lowerCase}"`);
@@ -149,6 +195,10 @@ export interface TextTypes {
   medium: boolean;
   long: boolean;
   languageDependent: boolean;
+  /** coBWeb: texts that are valid for a period (RSDCHABAS TXTTIMFL). */
+  timeDependent?: boolean;
+  /** coBWeb: extra-long texts, with long texts (RSDCHABAS TXTXLFL). */
+  extraLong?: boolean;
 }
 
 /**
@@ -158,7 +208,7 @@ export interface TextTypes {
 export function setTextProperties(xml: string, t: TextTypes | null): string {
   const on = t !== null && (t.short || t.medium || t.long);
   const attrs = on
-    ? ` languageDependentTextAvailable="${t.languageDependent}" shortTextAvailable="${t.short}" mediumTextAvailable="${t.medium}" longTextAvailable="${t.long}" withTexts="true"`
+    ? ` languageDependentTextAvailable="${t.languageDependent}" shortTextAvailable="${t.short}" mediumTextAvailable="${t.medium}" longTextAvailable="${t.long}" timeDependentTextAvailable="${t.timeDependent === true}" longTextXLAvailable="${t.extraLong === true}" withTexts="true"`
     : ' languageDependentTextAvailable="false" shortTextAvailable="false" withTexts="false"';
   if (!/<textProperties\b/.test(xml)) return xml;
   return xml.replace(/<textProperties\b[^>]*?(\/?)>/, (_m, close: string) => `<textProperties${attrs}${close}>`);
@@ -173,20 +223,63 @@ export function setBexDescription(xml: string, which: 'short' | 'long'): string 
   return xml;
 }
 
+/** coBWeb: SAP one-letter language codes for the ISO codes BW_LANGUAGE and ADT use. */
+const ISO_TO_SAP_LANGUAGE: Record<string, string> = {
+  DE: 'D', EN: 'E', FR: 'F', IT: 'I', ES: 'S', NL: 'N', PT: 'P',
+  RU: 'R', JA: 'J', KO: 'K', ZH: '1', PL: 'L', CS: 'C',
+};
+
+/**
+ * coBWeb: the SAP code of the language the document was read in (its ADT language), else of
+ * BW_LANGUAGE; undefined when neither is known.
+ */
+export function documentLanguage(xml: string): string | undefined {
+  const iso = xml.match(/<tlogoProperties\b[^>]*\badtcore:language="([^"]+)"/)?.[1] ?? process.env.BW_LANGUAGE;
+  if (!iso) return undefined;
+  return ISO_TO_SAP_LANGUAGE[iso.toUpperCase()] ?? iso.toUpperCase();
+}
+
+/**
+ * coBWeb: set attributes of the <texts> entry of one language. The document carries one entry
+ * per language; the others stay as they are. A missing entry is added. Without a known
+ * language the first entry is changed, as before.
+ */
+export function setLanguageTexts(xml: string, values: Record<string, string>): string {
+  const lang = documentLanguage(xml);
+  const own = lang ? xml.match(new RegExp(`<texts\\b[^>]*\\blanguage="${lang}"[^>]*/>`))?.[0] : xml.match(/<texts\b[^>]*\/>/)?.[0];
+  if (own) {
+    let entry = own;
+    for (const [k, v] of Object.entries(values)) {
+      entry = new RegExp(`\\b${k}="`).test(entry) ? entry.replace(new RegExp(`\\b${k}="[^"]*"`), `${k}="${v}"`) : entry.replace(/\s*\/>$/, ` ${k}="${v}"/>`);
+    }
+    return xml.replace(own, entry);
+  }
+  if (!lang) return xml;
+  const tag = `<texts language="${lang}" ${Object.entries(values).map(([k, v]) => `${k}="${v}"`).join(' ')}/>`;
+  const last = xml.lastIndexOf('<texts ');
+  if (last >= 0) {
+    const end = xml.indexOf('/>', last) + 2;
+    return xml.slice(0, end) + tag + xml.slice(end);
+  }
+  return xml.replace(/(<\/shortDescription>)/, `$1${tag}`);
+}
+
 /** coBWeb: an own short description (max 20 characters) instead of the cut long one. */
 export function setShortDescription(xml: string, short: string): string {
   let out = xml.replace(/<shortDescription>[^<]*<\/shortDescription>/, `<shortDescription>${short}</shortDescription>`);
-  out = out.replace(/(<texts\b[^/]*?)shortText="[^"]*"/, `$1shortText="${short}"`);
+  out = setLanguageTexts(out, { shortText: short });
   if (/\bshortDescriptionSet="/.test(out)) return out.replace(/\bshortDescriptionSet="[^"]*"/, 'shortDescriptionSet="true"');
   return out.replace(/(<\w+:infoObject\b)/, '$1 shortDescriptionSet="true"');
 }
 
-/** coBWeb: the long and short description, the texts element and the ADT description. */
+/**
+ * coBWeb: the long and short description in the language of the document, its texts entry and
+ * the ADT description. Texts in other languages are kept.
+ */
 export function setDescription(xml: string, desc: string): string {
   let out = xml.replace(/<longDescription>[^<]*<\/longDescription>/, `<longDescription>${desc}</longDescription>`);
   out = out.replace(/<shortDescription>[^<]*<\/shortDescription>/, `<shortDescription>${desc}</shortDescription>`);
-  out = out.replace(/(<texts\b[^/]*?)longText="[^"]*"/, `$1longText="${desc}"`);
-  out = out.replace(/(<texts\b[^/]*?)shortText="[^"]*"/, `$1shortText="${desc}"`);
+  out = setLanguageTexts(out, { shortText: desc, longText: desc });
   return out.replace(/\badtcore:description="[^"]*"/, `adtcore:description="${desc}"`);
 }
 
@@ -240,6 +333,8 @@ export interface CreateInfoObjectArgs {
   aggregation_type?: string;
   fixed_unit?: string;
   fixed_currency?: string;
+  /** coBWeb: unit characteristic (0CURRENCY, 0UNIT) instead of a fixed currency or unit. */
+  unit_infoobject?: string;
   // compound parent InfoObjects — CHA only; order matters (matches BW compound order)
   compound_infoobjects?: string[];
   // common
@@ -341,7 +436,7 @@ export async function bwCreateInfoObject(
 
     // fixedUnit / fixedCurrency: SAP only accepts these via PUT after creation
     // coBWeb: so do the description shown in queries and an own short description.
-    if (args.fixed_unit || args.fixed_currency || args.bex_description || args.short_description) {
+    if (args.fixed_unit || args.fixed_currency || args.unit_infoobject || args.bex_description || args.short_description) {
       const freshClient = createClientFromEnv();
       const getResult = await freshClient.get(`/sap/bw/modeling/iobj/${bwSeg(nameLower)}/m`, MEDIA_TYPES['iobj']);
       const timestamp = getResult.headers['timestamp'] ?? getResult.headers['TIMESTAMP'];
@@ -357,6 +452,7 @@ export async function bwCreateInfoObject(
         const cur = args.fixed_currency.toUpperCase();
         xml = xml.replace('<unitCurrencyInfoObjectRef', `<fixedCurrency>${cur}</fixedCurrency><unitCurrencyInfoObjectRef`);
       }
+      if (args.unit_infoobject) xml = setUnitInfoObject(xml, args.unit_infoobject); // coBWeb
       if (args.bex_description) xml = setBexDescription(xml, args.bex_description);
       if (args.short_description) xml = setShortDescription(xml, args.short_description);
 
@@ -501,7 +597,11 @@ export async function bwCreateInfoObject(
     for (const parent of args.compound_infoobjects) {
       const parentLower = parent.toLowerCase();
       const parentUpper = parent.toUpperCase();
-      const parentGet = await freshClient.get(`/sap/bw/modeling/iobj/${bwSeg(parentLower)}/a`, MEDIA_TYPES['iobj']);
+      // coBWeb: a parent created moments ago in the same call is not in BW's cache yet; read
+      // past the cache, and the saved version when it is not active yet.
+      const parentGet = await freshClient
+        .get(`/sap/bw/modeling/iobj/${bwSeg(parentLower)}/a?forceCacheUpdate=true`, MEDIA_TYPES['iobj'])
+        .catch(() => freshClient.get(`/sap/bw/modeling/iobj/${bwSeg(parentLower)}/m?forceCacheUpdate=true`, MEDIA_TYPES['iobj']));
       const parentXml = parentGet.body;
       const parentProps = parseInfoObjectProps(parentXml);
       const parentLongDescMatch = parentXml.match(/<longDescription>([^<]+)<\/longDescription>/);
@@ -614,8 +714,14 @@ export interface UpdateInfoObjectArgs {
   lower_case?: boolean;
   /** coBWeb: allow or forbid hierarchies (characteristics only). */
   hierarchies?: boolean;
+  /** coBWeb: version dependency and intervals of the hierarchies. */
+  hierarchy_options?: { versionDependent?: boolean; intervals?: boolean; timeDependency?: string; signReversal?: boolean };
+  /** coBWeb: master data on or off. */
+  master_data?: boolean;
   fixed_unit?: string;
   fixed_currency?: string;
+  /** coBWeb: unit characteristic (0CURRENCY, 0UNIT) instead of a fixed currency or unit. */
+  unit_infoobject?: string;
   /** coBWeb: text types; null switches texts off. */
   text_types?: TextTypes | null;
   /** coBWeb: description shown in queries. */
@@ -685,6 +791,9 @@ export async function bwUpdateInfoObject(
           xml = xml.replace('<unitCurrencyInfoObjectRef', `<fixedCurrency>${cur}</fixedCurrency><unitCurrencyInfoObjectRef`);
         }
       }
+      // coBWeb: fixed currency/unit and unit characteristic replace each other.
+      if (args.fixed_currency || args.fixed_unit) xml = clearUnitInfoObject(xml);
+      if (args.unit_infoobject) xml = setUnitInfoObject(xml, args.unit_infoobject);
       await freshClient.put('iobj', nameLower, lockHandle, xml, timestamp, args.transport);
       const activationClient = createClientFromEnv();
       await activationClient.activate('iobj', nameLower, lockHandle);
@@ -716,9 +825,15 @@ export async function bwUpdateInfoObject(
       const displayInQuery = attr.displayInQuery ?? true;
       const useTextOfOrig = attr.useTextOfOriginalCharacteristic ?? true;
       const ref = `../../${attrLower}/a/model.iobj#//`;
+      // coBWeb: the type of the attribute itself (CHA, KYF, UNI, TIM); key figures, units and
+      // time characteristics can be display attributes. Only characteristics navigate.
+      const iobjType = attrXml.match(/<infoObjectType>([^<]+)<\/infoObjectType>/)?.[1] ?? 'CHA';
+      const timeDependent = attr.timeDependent ?? false;
 
       if (attr.type === 'NAV') {
-        const timeDependent = attr.timeDependent ?? false;
+        if (iobjType !== 'CHA') {
+          throw new Error(`${attrUpper} is a ${({ KYF: 'key figure', UNI: 'unit', TIM: 'time characteristic' } as Record<string, string>)[iobjType] ?? iobjType}; it can be a display attribute, not a navigation attribute.`);
+        }
         attrXmlParts.push(
           `<attributeN` +
           ` description="${description}"` +
@@ -739,7 +854,7 @@ export async function bwUpdateInfoObject(
         attrXmlParts.push(
           `<attributeN` +
           ` description="${description}"` +
-          ` infoObjectType="CHA"` +
+          ` infoObjectType="${iobjType}"` +
           ` name="${attrUpper}"` +
           ` ref="${ref}"` +
           ` shortDescription="${shortDescription}"` +
@@ -750,6 +865,7 @@ export async function bwUpdateInfoObject(
           ` length="${props.length}"` +
           ` partOfIndex="false"` +
           ` sidKeyFigure="false"` +
+          (timeDependent ? ` timeDependent="true"` : '') +
           ` type="DIS"` +
           ` useTextOfOriginalCharacteristic="${useTextOfOrig}"/>`
         );
@@ -792,6 +908,9 @@ export async function bwUpdateInfoObject(
       xml = setLowerCase(xml, args.lower_case);
     }
     if (args.hierarchies !== undefined) xml = setHierarchies(xml, args.hierarchies);
+    if (args.hierarchy_options) xml = setHierarchyOptions(xml, args.hierarchy_options); // coBWeb
+    if (args.master_data !== undefined) xml = setMasterData(xml, args.master_data); // coBWeb
+    else if (replaceAttributes && attributes.length > 0) xml = setMasterData(xml, true); // coBWeb: attributes need master data
     if (args.text_types !== undefined) xml = setTextProperties(xml, args.text_types);
 
     // Patch description if provided

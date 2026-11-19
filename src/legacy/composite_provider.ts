@@ -5,12 +5,23 @@
 
 import {
   BwClient,
+  MEDIA_TYPES, // coBWeb
   decodeXmlEntities,
   freshRead,
   bwSeg,
   bwSegUpper,
   stripInfoAreaSentinel,
 } from '../bw/client.js';
+
+
+/**
+ * coBWeb: the CompositeProvider schema version the system announces in its media type
+ * (hcpr-v1_15_0 → 1.15), so a new CompositeProvider is written in the system's version.
+ */
+export function hcprSchemaVersion(mediaType: string = MEDIA_TYPES['hcpr'] ?? ''): string {
+  const m = mediaType.match(/hcpr-v(\d+)_(\d+)/);
+  return m ? `${Number(m[1])}.${Number(m[2])}` : '1.15';
+}
 
 export const HCPR_ACCEPT = [ // coBWeb: exported
   'application/vnd.sap.bw.modeling.hcpr-v1_0_0+xml',
@@ -452,7 +463,7 @@ export async function bwCreateCompositeProvider(
 
   const body =
     `<?xml version="1.0" encoding="UTF-8"?>\n` +
-    `<Composite:compositeView ${HCPR_XMLNS} schemaVersion="1.15" name="${nameUpper}" readOnly="false"` +
+    `<Composite:compositeView ${HCPR_XMLNS} schemaVersion="${hcprSchemaVersion()}" name="${nameUpper}" readOnly="false"` +
     ` defaultNode="#///${nodeName}" clientDependent="false"${stackableAttr}>\n` +
     `  <endUserTexts label="${escapeXmlAttr(label)}"/>\n` +
     `  <viewNode xsi:type="${xsiType}" name="${nodeName}">\n` +
@@ -642,7 +653,8 @@ export async function fetchCompositeSourceFields(
       // fields whose name was too long and got hashed into "<prefix>-<hash>" — is not
       // addressable as an input field.
       const fieldBased = Boolean(dimension) && name.startsWith(`${fieldNamePrefix}-`);
-      const infoObjectBased = !dimension && Boolean(sourceInfoObject) && name === sourceInfoObject;
+      // coBWeb: an InfoObject field assigned to a field group carries a dimension as well.
+      const infoObjectBased = !fieldBased && Boolean(sourceInfoObject) && name === sourceInfoObject;
       if (!name || (!fieldBased && !infoObjectBased)) continue;
 
       const inlineTypeXml = compositeInlineType(body);
@@ -667,7 +679,9 @@ export async function fetchCompositeSourceFields(
           ? unitCurrencyRaw.slice(refPrefix.length)
           : undefined,
         outputLength: outputLengthRaw ? parseInt(outputLengthRaw, 10) : 0,
-        isMetaObject: /<consumptionViewProperties\b[^>]*\bmetaObject="true"/.test(body),
+        // coBWeb: the package dimension of a CompositeProvider source (InfoProvider, request,
+        // data package, record) is technical as well.
+        isMetaObject: /<consumptionViewProperties\b[^>]*\bmetaObject="true"/.test(body) || dimension === `#///${providerName.toUpperCase()}P§`,
       });
     }
   }
@@ -1316,6 +1330,39 @@ export async function bwUpdateCompositeProviderFields(
     changed,
     ...(skipped.length ? { skipped } : {}),
   });
+}
+
+/**
+ * coBWeb: switch the navigation attributes of one InfoObject field (complete list). BW keeps
+ * them as <navigationAttribute infoObjectName="<IOBJ>__<ATTR>"> children of the field's element,
+ * after its local properties.
+ */
+export async function bwSetNavigationAttributes(
+  client: BwClient,
+  compositeProviderName: string,
+  field: string,
+  attributes: { name: string; label: string }[],
+  transport?: string,
+): Promise<string> {
+  const cpUpper = compositeProviderName.toUpperCase();
+  const cpResult = await freshRead(HCPR_PATH(compositeProviderName), HCPR_ACCEPT);
+  const timestamp = cpResult.headers['timestamp'] ?? cpResult.headers['TIMESTAMP'];
+  let xml = cpResult.body;
+  const re = new RegExp(`<element\\b[^>]*\\bname="${field.toUpperCase()}"[^>]*>[\\s\\S]*?<\\/element>`);
+  const element = xml.match(re)?.[0];
+  if (!element) return JSON.stringify({ success: false, message: `CompositeProvider ${cpUpper} has no field ${field.toUpperCase()}.` });
+  const iobj = element.match(/\binfoObjectName="([^"]+)"/)?.[1];
+  if (!iobj) return JSON.stringify({ success: false, message: `Field ${field.toUpperCase()} has no InfoObject, so it has no navigation attributes.` });
+  const nav = attributes
+    .map((a) => `<navigationAttribute infoObjectName="${iobj}__${a.name.toUpperCase()}" infoObjectType="CHA"><descriptions label="${escapeXmlAttr(a.label)}"/></navigationAttribute>`)
+    .join('');
+  let next = element.replace(/<navigationAttribute\b[\s\S]*?<\/navigationAttribute>|<navigationAttribute\b[^>]*\/>/g, '');
+  // After <localProperties> (BW's order), else after the inline type.
+  const after = next.match(/<localProperties\b[^>]*\/>|<localProperties\b[\s\S]*?<\/localProperties>/)?.[0] ?? next.match(/<inlineType\b[^>]*\/>/)?.[0];
+  next = after ? next.replace(after, () => `${after}${nav}`) : next.replace(/<\/element>$/, `${nav}</element>`);
+  xml = xml.replace(element, () => next);
+  const lockHandle = await putModel(client, compositeProviderName, xml, timestamp, transport);
+  return JSON.stringify({ success: true, lock_handle: lockHandle, composite_provider_name: cpUpper, object_type: 'hcpr' });
 }
 
 /**

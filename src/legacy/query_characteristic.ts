@@ -76,6 +76,8 @@ export interface CharacteristicSpec {
   display_level?: DisplayLevel;
   sorting?: SortingSpec;
   hierarchy?: HierarchySpec;
+  /** coBWeb: the description of the characteristic in this query; "default" is the InfoObject's. */
+  description?: string;
 }
 
 export interface UpdateQueryCharacteristicArgs {
@@ -111,6 +113,12 @@ function readModeEl(type: AccessType): string {
 function cumulationEl(v: Switch): string {
   if (v === 'default') return '<Qry:cumulation default="true"/>';
   return `<Qry:cumulation default="false" showCumulated="${bool(v === 'on')}"/>`;
+}
+
+/** coBWeb: an own description of the characteristic in this query, or back to the InfoObject's. */
+function descriptionEl(v: string): string {
+  if (v === 'default') return '<Qry:description default="true"/>';
+  return `<Qry:description default="false" value="${escapeXml(v)}"/>`;
 }
 
 function displayLevelEl(v: DisplayLevel): string {
@@ -347,6 +355,10 @@ function applyToDimension(block: DimensionBlock, spec: CharacteristicSpec, appli
   if (spec.hierarchy !== undefined) {
     element = applyHierarchy(element, spec.hierarchy, applied);
   }
+  if (spec.description !== undefined) {
+    element = replaceDirectChild(element, 'description', descriptionEl(spec.description), what);
+    applied.push('description');
+  }
 
   return element;
 }
@@ -414,9 +426,10 @@ export async function bwUpdateQueryCharacteristic(
   const report: AppliedReport[] = [];
   const mutate = (xml: string): string => applyCharacteristicSpecs(xml, args.characteristics, report);
 
-  const { messages } = await withQueryDocument(client, args.query_name, mutate, args.transport);
+  const { messages, unchanged } = await withQueryDocument(client, args.query_name, mutate, args.transport, { skipUnchanged: true });
   return JSON.stringify({
     success: true,
+    ...(unchanged ? { unchanged: true } : {}),
     query_name: args.query_name.toUpperCase(),
     characteristics: report.sort((a, b) => a.characteristic.localeCompare(b.characteristic)),
     check_messages: messages,

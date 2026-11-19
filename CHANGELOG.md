@@ -2,6 +2,41 @@
 
 All notable changes to coBWeb. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 1.4.0 – 2026-11-19
+
+### Added
+
+- **Checks and runtime:** `bw_activate(check_only=true)` runs BW's activation check without
+  activating; `bw_run(action="restart_step")` repeats a failed step of a process chain run.
+- **InfoObjects:** currency or unit per record from a unit characteristic; master data on and
+  off; extra-long and time-dependent texts; hierarchy settings (version and time dependency,
+  intervals, sign reversal); key figures, units and time characteristics as display attributes.
+- **DataStore objects:** static range partitions; SID determination per field.
+- **CompositeProviders:** navigation attributes.
+- **Transformations and DTPs:** lookups bind the full key of the lookup object
+  (`lookup.key_mapping`); DTP execution settings (package size, parallel processing, SAP HANA
+  execution, error handling).
+- **Queries:** own descriptions of characteristics per query.
+- **Modeling help:** fields an object needs come along (compounding parents, unit
+  characteristics); InfoAreas can move to the top level.
+- **Sessions:** the BW sessions of a call end with it (`COBWEB_END_SESSIONS`); connections are
+  reused.
+
+### Changed
+
+- Requests are checked for a valid TSN before they are read or changed; a DTP start without new
+  data reports "nothing loaded"; CompositeProviders are written in the system's schema version;
+  repeated query characteristic settings report `unchanged`.
+
+### Fixed
+
+- Several write paths that produced wrong results: type changes of DataStore objects,
+  descriptions in the wrong language or on the wrong element, transformation aggregations BW
+  ignores, lookups into fields without InfoObject, InfoObject fields in field groups as
+  CompositeProvider inputs, compounded characteristics created in one call with their parent,
+  characteristics with attributes left inactive.
+- Dependencies updated (`npm audit`: no known vulnerabilities).
+
 ## 1.3.0 – 2026-11-05
 
 ### Added

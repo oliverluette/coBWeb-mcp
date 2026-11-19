@@ -5,6 +5,7 @@ import { record } from './record.js';
 import axios, { AxiosInstance, AxiosResponse } from 'axios';
 import https from 'https';
 import { randomUUID } from 'crypto';
+import { AsyncLocalStorage } from 'node:async_hooks'; // coBWeb
 import * as fs from 'fs';
 import { currentClient } from './request-context.js';
 // Value import, but no cycle at runtime: platform.ts takes BwClient as a type only.
@@ -309,6 +310,53 @@ export interface BwClientOptions {
  */
 const lockSessions = new Map<string, { client: BwClient; handle: string }>();
 
+// ── coBWeb: sessions ─────────────────────────────────────────────────────────
+/**
+ * One connection pool for all clients: sockets stay open between requests (keep-alive).
+ * Sessions are told apart by their cookies, not by the socket. A socket the server has closed
+ * meanwhile is retried once (withTransportRetry).
+ */
+const AGENT = new https.Agent({ rejectUnauthorized: false, keepAlive: true });
+
+/** Clients created during the current tool call (see inCallScope). */
+const callScope = new AsyncLocalStorage<Set<BwClient>>();
+/** Clients that may still have a session in BW, for the shutdown. */
+const openSessions = new Set<BwClient>();
+
+/** Sessions end after each call unless COBWEB_END_SESSIONS=false (a proxy that keeps them). */
+export function endSessionsEnabled(): boolean {
+  return process.env.COBWEB_END_SESSIONS !== 'false';
+}
+
+function holdsLock(client: BwClient): boolean {
+  for (const held of lockSessions.values()) if (held.client === client) return true;
+  return false;
+}
+
+async function endSessions(clients: Iterable<BwClient>, keepLocked: boolean): Promise<void> {
+  const ending = [...clients].filter((c) => c.hasSession() && !(keepLocked && holdsLock(c)));
+  await Promise.all(ending.map((c) => Promise.race([c.logoff(), new Promise<void>((r) => setTimeout(r, 5000).unref())])));
+}
+
+/**
+ * Run one tool call; afterwards end every BW session it opened, except one that still holds a
+ * lock (it is ended with the unlock's call or at shutdown). The answer does not wait for it.
+ */
+export async function inCallScope<T>(fn: () => Promise<T>): Promise<T> {
+  if (!endSessionsEnabled()) return fn();
+  const opened = new Set<BwClient>();
+  try {
+    return await callScope.run(opened, fn);
+  } finally {
+    void endSessions(opened, true).catch(() => undefined);
+  }
+}
+
+/** End every session this process still has in BW, locks included (shutdown). */
+export async function endAllSessions(): Promise<void> {
+  await endSessions(openSessions, false);
+}
+
 function lockKey(identity: string, type: string, name: string): string {
   return `${identity}|${type.toLowerCase()}/${name.toLowerCase()}`;
 }
@@ -377,10 +425,12 @@ export class BwClient {
         }),
         ...(opts.language ? { 'sap-language': opts.language } : {}),
       },
-      httpsAgent: new https.Agent({ rejectUnauthorized: false }),
+      httpsAgent: AGENT, // coBWeb: shared, keep-alive
       validateStatus: () => true,
     });
     delete this.http.defaults.headers.post['Content-Type'];
+    callScope.getStore()?.add(this); // coBWeb
+    openSessions.add(this); // coBWeb
     delete (this.http.defaults.headers as any).common['Content-Type'];
 
     // Proxy credentials belong on every request, unlike the identity header — the
@@ -420,10 +470,20 @@ export class BwClient {
     return new BwClient(this.opts);
   }
 
+  /** coBWeb: whether BW gave this client a session (it holds session cookies). */
+  hasSession(): boolean {
+    return this.opts.auth.kind !== 'cookies' && this.cookies.size > 0;
+  }
+
   /** coBWeb: ends the logon of this client (best effort); a cookie session belongs to the browser and stays. */
   async logoff(): Promise<void> {
-    if (this.opts.auth.kind === 'cookies') return;
-    await this.rawGet('/sap/public/bc/icf/logoff', { Accept: '*/*' }).catch(() => {/* best effort */});
+    openSessions.delete(this);
+    if (!this.hasSession()) return;
+    await this.http
+      .get('/sap/public/bc/icf/logoff', { headers: { Accept: '*/*', ...this.cookieHeaders() }, responseType: 'text' })
+      .catch(() => {/* best effort */});
+    this.cookies.clear();
+    this.csrfToken = null;
   }
 
   /**
@@ -954,6 +1014,42 @@ export class BwClient {
    * Pattern: POST /sap/bw/modeling/activation
    * lockHandle is empty string for DTP activation.
    */
+  /**
+   * coBWeb: run BW's activation check on the saved inactive version, without activating and
+   * without a lock (POST /sap/bw/modeling/checkruns, the check collection of the discovery).
+   * Returns the message feed.
+   */
+  async check(type: string, name: string, sourceSystem?: string): Promise<string> {
+    await this.ensureCsrf();
+    const typeLower = type.toLowerCase();
+    const href = typeLower === 'rsds'
+      ? `/sap/bw/modeling/rsds/${bwSegUpper(name)}/${(sourceSystem ?? '').toUpperCase()}/m`
+      : `/sap/bw/modeling/${typeLower}/${bwSeg(name)}/m`;
+    // Like before an activation: the check reads the current inactive version, not a buffered one.
+    await this.get(`${href}?forceCacheUpdate=true`, resolveMediaType(type)).catch(() => undefined);
+    const body = `<?xml version="1.0" encoding="UTF-8"?>
+<atom:feed xmlns:atom="http://www.w3.org/2005/Atom" xmlns:bwModel="http://www.sap.com/bw/modeling">
+  <atom:entry>
+    <atom:content type="${resolveMediaType(type)}">
+      <bwModel:checkProperties version="inactive" modelContent="" lockHandle=""/>
+    </atom:content>
+    <atom:link href="${href}" type="application/*" rel="self"/>
+  </atom:entry>
+</atom:feed>`;
+    const response = await this.http.post('/sap/bw/modeling/checkruns', body, {
+      headers: {
+        'Content-Type': 'application/atom+xml;type=entry',
+        Accept: 'application/atom+xml;type=feed',
+        'X-CSRF-Token': this.csrfToken!,
+        ...this.cookieHeaders(),
+      },
+      responseType: 'text',
+    });
+    this.updateCookies(response);
+    if (response.status >= 400) throw bwHttpError(`POST /sap/bw/modeling/checkruns (${typeLower} ${name})`, response.status, response.data);
+    return String(response.data);
+  }
+
   async activate(type: string, name: string, lockHandle: string, corrNr?: string, sourceSystem?: string): Promise<string> {
     const session = this;
     await session.ensureCsrf();
@@ -1098,7 +1194,7 @@ export class BwClient {
     const freshHttp = axios.create({
       baseURL: this.http.defaults.baseURL,
       proxy: this.proxyConfig(),
-      httpsAgent: new https.Agent({ rejectUnauthorized: false }),
+      httpsAgent: AGENT, // coBWeb: shared, keep-alive
       validateStatus: () => true,
       // Wipe every axios default-header bucket so nothing leaks through
       headers: { common: {}, get: {}, post: {}, put: {}, patch: {}, delete: {}, head: {} } as any,
@@ -1170,7 +1266,7 @@ export class BwClient {
     const freshHttp = axios.create({
       baseURL: this.http.defaults.baseURL,
       proxy: this.proxyConfig(),
-      httpsAgent: new https.Agent({ rejectUnauthorized: false }),
+      httpsAgent: AGENT, // coBWeb: shared, keep-alive
       validateStatus: () => true,
       headers: { common: {}, get: {}, post: {}, put: {}, patch: {}, delete: {}, head: {} } as any,
     });
@@ -1207,7 +1303,7 @@ export class BwClient {
     const freshHttp = axios.create({
       baseURL: this.http.defaults.baseURL,
       proxy: this.proxyConfig(),
-      httpsAgent: new https.Agent({ rejectUnauthorized: false }),
+      httpsAgent: AGENT, // coBWeb: shared, keep-alive
       validateStatus: () => true,
       headers: { common: {}, get: {}, post: {}, put: {}, patch: {}, delete: {}, head: {} } as any,
     });

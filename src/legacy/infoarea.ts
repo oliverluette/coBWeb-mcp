@@ -12,6 +12,8 @@ export interface MoveObjectArgs {
   objectType: string;
   objectName: string;
   targetInfoArea: string;
+  /** coBWeb: CHILD (default) puts it into the target; BEFORE and AFTER next to it, on its level. */
+  position?: 'CHILD' | 'BEFORE' | 'AFTER';
 }
 
 /**
@@ -34,7 +36,7 @@ export async function bwMoveObject(
       <bwModel:moveProperties
         targetObjectType="AREA"
         targetObjectName="${targetUpper}"
-        movePosition="CHILD"
+        movePosition="${args.position ?? 'CHILD'}"
         version="inactive"
         lockHandle="">
       </bwModel:moveProperties>
